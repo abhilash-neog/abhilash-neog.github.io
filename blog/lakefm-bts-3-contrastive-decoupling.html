@@ -1,0 +1,416 @@
+<!DOCTYPE HTML>
+<html lang="en">
+  <head>
+    <meta http-equiv="Content-Type" content="text/html; charset=UTF-8">
+    <title>Part 3: Contrastive Lake Identity, Weighted InfoNCE, and Two-Stream Decoupling - Abhilash Neog</title>
+    <meta name="author" content="Abhilash Neog">
+    <meta name="description" content="How LakeFM decouples static site identity from dynamic weather forecasts, packs positive pairs without hanging multi-GPU DDP, and stabilizes Weighted InfoNCE with warmup and EMA.">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <link rel="canonical" href="https://abhilash-neog.github.io/blog/lakefm-bts-3-contrastive-decoupling.html">
+    <link rel="shortcut icon" href="../images/favicon/favicon.ico" type="image/x-icon">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Source+Sans+3:ital,wght@0,400;0,600;0,700;1,400&family=Source+Serif+4:opsz,wght@8..60,500;8..60,600&display=swap" rel="stylesheet">
+    <link rel="stylesheet" type="text/css" href="../stylesheet.css">
+
+    <!-- KaTeX -->
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" crossorigin="anonymous">
+    <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js" crossorigin="anonymous"></script>
+    <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js" crossorigin="anonymous"
+      onload="renderMathInElement(document.body, {
+        delimiters: [
+          {left: '$$', right: '$$', display: true},
+          {left: '$', right: '$', display: false}
+        ],
+        throwOnError: false
+      });"></script>
+
+    <!-- Prism.js -->
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/prismjs@1.29.0/themes/prism.min.css" crossorigin="anonymous">
+
+    <!-- GoatCounter Analytics -->
+    <script data-goatcounter="https://humblefool008.goatcounter.com/count"
+        async src="//gc.zgo.at/count.js"></script>
+  </head>
+
+  <body>
+    <main class="post-page">
+      <a class="post-back" href="../index.html">&larr; Back to Home</a>
+
+      <article class="post-article">
+        <header class="post-header">
+          <h1>Part 3: Contrastive Lake Identity, Weighted InfoNCE, and Two-Stream Decoupling</h1>
+          <p class="post-meta">
+            <span><b>Series:</b> Research BTS (<a href="https://arxiv.org/pdf/2606.11268">LakeFM, KDD 2026</a>)</span>
+            <span class="meta-sep" aria-hidden="true">&middot;</span>
+            <span><b>Read time:</b> ~7 min</span>
+          </p>
+        </header>
+
+        <p>
+          Imagine handing <a href="lakefm-bts-2-structured-attention.html">LakeFM&rsquo;s encoder</a> a 14-day window from a monitoring lake. To forecast how water quality evolves next week, the model actually needs to extract two opposite kinds of signal from that exact same sequence:
+        </p>
+        <ul>
+          <li><strong>The lake&rsquo;s fixed personality:</strong> Deep vs. shallow bathymetry, nutrient richness, or whether it drains rivers vs. groundwater seepage - properties that stay nearly constant across seasons.</li>
+          <li><strong>The fast weather trajectory:</strong> Day-to-day heatwaves, cold fronts, storm inflows, and solar shifts disturbing the water column right now.</li>
+        </ul>
+        <p>
+          Teaching one backbone to capture both traits creates four coupled engineering hurdles - from avoiding a latent tug-of-war to preventing multi-GPU deadlocks during batch sampling. Let&rsquo;s walk through how <a href="https://arxiv.org/pdf/2606.11268">LakeFM</a> solves them step by step.
+        </p>
+
+        <div class="mod-block mod-var">
+          <span class="mod-tag">Two-Stream Split</span>
+          <h2 id="latent-split-heading">1. Why Split One Representation into Two Streams?</h2>
+          <p>
+            Here is what breaks if we do <strong>not</strong> separate lake identity from forecasting dynamics inside one shared bottleneck:
+          </p>
+          <p>
+            Suppose we want an embedding that recognizes Lake Mendota regardless of season. Contrastive learning pulls a freezing <strong>January window</strong> and a hot <strong>July window</strong> from Lake Mendota toward the <em>exact same vector</em>. If the forecasting decoder reads that exact same compressed space, merging January and July erases the seasonal temperature shifts the forecaster depends on! Conversely, optimizing purely for short-term weather ignores macro-scale site identity.
+          </p>
+
+          <figure class="post-figure">
+            <svg viewBox="0 0 720 218" role="img" aria-labelledby="p3-fig1-title p3-fig1-desc" xmlns="http://www.w3.org/2000/svg" style="font-family: 'Source Sans 3', 'Segoe UI', Helvetica, Arial, sans-serif;">
+              <title id="p3-fig1-title">Shared Bottleneck Tug-of-War vs. Two-Head Latent Split</title>
+              <desc id="p3-fig1-desc">Left compares what breaks without splitting: a single shared space forces Mendota January and Mendota July together, erasing weather variations needed for forecasting. Right shows LakeFM's two linear heads: Site Fingerprint pools time to match Mendota Jan and July, while Temporal Dynamics keeps Jan and July distinct for the forecast decoder.</desc>
+              <defs>
+                <marker id="p3-plum" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+                  <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#8f1d6b"/>
+                </marker>
+                <marker id="p3-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+                  <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#1772d0"/>
+                </marker>
+              </defs>
+
+              <rect x="0" y="0" width="720" height="218" fill="#ffffff"/>
+
+              <!-- Left: Single Shared Bottleneck (Tug-of-War) -->
+              <rect x="12" y="12" width="290" height="194" rx="8" fill="#faf1f6" stroke="#8f1d6b" stroke-dasharray="4 3"/>
+              <text x="157" y="34" text-anchor="middle" font-size="11.5" font-weight="700" fill="#8f1d6b">Without Splitting: Tug-of-War</text>
+
+              <rect x="28" y="50" width="110" height="32" rx="5" fill="#ffffff" stroke="#1772d0"/>
+              <text x="83" y="70" text-anchor="middle" font-size="10" font-weight="600" fill="#222222">Mendota (Jan)</text>
+              <rect x="176" y="50" width="110" height="32" rx="5" fill="#ffffff" stroke="#b45309"/>
+              <text x="231" y="70" text-anchor="middle" font-size="10" font-weight="600" fill="#222222">Mendota (Jul)</text>
+
+              <path d="M 102 82 C 122 104, 134 114, 150 116" fill="none" stroke="#8f1d6b" stroke-width="1.6" marker-end="url(#p3-plum)"/>
+              <path d="M 212 82 C 192 104, 180 114, 164 116" fill="none" stroke="#8f1d6b" stroke-width="1.6" marker-end="url(#p3-plum)"/>
+
+              <rect x="52" y="122" width="210" height="68" rx="6" fill="#ffffff" stroke="#8f1d6b"/>
+              <text x="157" y="144" text-anchor="middle" font-size="10.5" font-weight="700" fill="#8f1d6b">Collapsed Single Space</text>
+              <text x="157" y="162" text-anchor="middle" font-size="9.5" fill="#555555">Identity loss pulls Jan &amp; Jul together</text>
+              <text x="157" y="178" text-anchor="middle" font-size="9.5" font-weight="600" fill="#8f1d6b">&#8594; Erases daily weather signals</text>
+
+              <!-- Right: Two-Head Split -->
+              <rect x="318" y="12" width="390" height="194" rx="8" fill="#f8fbff" stroke="#1772d0" stroke-width="1.2"/>
+              <text x="513" y="34" text-anchor="middle" font-size="11.5" font-weight="700" fill="#1772d0">LakeFM Fix: Two Linear Projections</text>
+
+              <rect x="334" y="84" width="102" height="58" rx="6" fill="#fafafa" stroke="#444444"/>
+              <text x="385" y="110" text-anchor="middle" font-size="11" font-weight="700" fill="#222222">Encoder</text>
+              <text x="385" y="126" text-anchor="middle" font-size="9.5" fill="#555555">Tokens</text>
+
+              <path d="M 436 102 C 456 102, 460 66, 484 66" fill="none" stroke="#8f1d6b" stroke-width="1.7" marker-end="url(#p3-plum)"/>
+              <path d="M 436 124 C 456 124, 460 160, 484 160" fill="none" stroke="#1772d0" stroke-width="1.7" marker-end="url(#p3-blue)"/>
+
+              <rect x="490" y="46" width="204" height="52" rx="6" fill="#faf1f6" stroke="#8f1d6b"/>
+              <text x="592" y="66" text-anchor="middle" font-size="10.5" font-weight="700" fill="#8f1d6b">Site Fingerprint (Pooled)</text>
+              <text x="592" y="84" text-anchor="middle" font-size="9.5" fill="#555555">Jan &amp; Jul cluster by site identity</text>
+
+              <rect x="490" y="132" width="204" height="56" rx="6" fill="#e8f1fb" stroke="#1772d0"/>
+              <text x="592" y="152" text-anchor="middle" font-size="10.5" font-weight="700" fill="#1772d0">Dynamics Stream (Sequence)</text>
+              <text x="592" y="170" text-anchor="middle" font-size="9.5" fill="#222222">Jan vs. Jul weather stays distinct</text>
+            </svg>
+            <figcaption>
+              <strong>Figure 1: Why One Bottleneck Fails vs. Two-Stream Decoupling.</strong>
+              Splitting the encoder output lets one branch collapse across seasons to learn timeless lake traits while the second preserves time-varying weather for the forecasting decoder.
+            </figcaption>
+          </figure>
+
+          <p>
+            In code, two bias-free linear layers split the encoder tokens cleanly right before pooling and decoding:
+          </p>
+
+<pre><code class="language-python">site_tokens = self.static_proj(x_enc)               # branch 1: timeless lake traits
+dynamics_tokens = self.temporal_proj(x_enc)         # branch 2: weather dynamics -&gt; decoder
+site_vec = self.cl_proj(site_tokens, valid_mask)    # attention-pool into 1 vector per window</code></pre>
+
+          <div class="alt-note">
+            <strong>Alternative:</strong> Enforcing hard orthogonality penalties between the two branches sounds clean on paper, but over-constrains physics (because static traits like depth legitimately shape thermal inertia and daily swings). Purely loss-driven splitting lets each objective specialize its own linear projection naturally.
+          </div>
+        </div>
+
+        <div class="mod-block mod-val">
+          <span class="mod-tag">Contrastive Objective</span>
+          <h2 id="cl-heading">2. Contrastive Learning &amp; Weighted InfoNCE</h2>
+          <p>
+            How do we supervise that <strong>site fingerprint</strong> branch without hand-labeling lake ecosystems? Contrastive learning works like a simple matching game in vector space: pull <strong>positive pairs</strong> (examples sharing the same underlying identity) close together, and push <strong>negative pairs</strong> apart.
+          </p>
+          <p>
+            In LakeFM, a <strong>positive pair</strong> consists of any two time windows sampled from the <strong>same lake across different dates</strong> (e.g., Lake Mendota in June vs. Lake Mendota in September). Windows from <strong>different lakes</strong> serve as negatives.
+          </p>
+          <p>
+            Wait - are all different lakes complete opposites? Not quite. Two deep oligotrophic lakes in northern Wisconsin behave far more similarly than a shallow Florida marsh and a Colorado alpine lake. Rather than always assigning strict binary <code>0 / 1</code> labels, LakeFM supports <strong>Weighted InfoNCE</strong>: optional trajectory similarity weights (computed via Dynamic Time Warping between normalized curves) soften negative penalties on physically similar lakes smoothly between <code>0</code> and <code>1</code>.
+          </p>
+
+          <figure class="post-figure">
+            <svg viewBox="0 0 720 198" role="img" aria-labelledby="p3-fig2-title p3-fig2-desc" xmlns="http://www.w3.org/2000/svg" style="font-family: 'Source Sans 3', 'Segoe UI', Helvetica, Arial, sans-serif;">
+              <title id="p3-fig2-title">Lake Contrastive Matching and Weighted InfoNCE Similarity</title>
+              <desc id="p3-fig2-desc">Left illustrates positive pairs from the same lake (Mendota June and Sept) pulling together while negatives from a different lake push apart. Right shows hard 0/1 matching compared to continuous soft similarity weights between 0 and 1.</desc>
+              <defs>
+                <marker id="p3-pull" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse">
+                  <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#1772d0"/>
+                </marker>
+                <marker id="p3-push" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse">
+                  <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#8f1d6b"/>
+                </marker>
+              </defs>
+
+              <rect x="0" y="0" width="720" height="198" fill="#ffffff"/>
+
+              <!-- Left: Matching Game -->
+              <rect x="12" y="12" width="336" height="174" rx="8" fill="#f8fbff" stroke="#d5e2f2"/>
+              <text x="180" y="34" text-anchor="middle" font-size="11.5" font-weight="700" fill="#222222">Site Fingerprint Matching Game</text>
+
+              <circle cx="88" cy="84" r="24" fill="#e8f1fb" stroke="#1772d0" stroke-width="1.5"/>
+              <text x="88" y="81" text-anchor="middle" font-size="9.5" font-weight="700" fill="#1772d0">Mendota</text>
+              <text x="88" y="94" text-anchor="middle" font-size="8.5" fill="#555555">Jun 14</text>
+
+              <circle cx="192" cy="84" r="24" fill="#e8f1fb" stroke="#1772d0" stroke-width="1.5"/>
+              <text x="192" y="81" text-anchor="middle" font-size="9.5" font-weight="700" fill="#1772d0">Mendota</text>
+              <text x="192" y="94" text-anchor="middle" font-size="8.5" fill="#555555">Sep 02</text>
+
+              <line x1="116" y1="84" x2="164" y2="84" stroke="#1772d0" stroke-width="1.8" marker-start="url(#p3-pull)" marker-end="url(#p3-pull)"/>
+              <text x="140" y="54" text-anchor="middle" font-size="9.5" font-weight="700" fill="#1772d0">+ Pull together</text>
+
+              <circle cx="294" cy="134" r="24" fill="#faf1f6" stroke="#8f1d6b" stroke-width="1.5"/>
+              <text x="294" y="131" text-anchor="middle" font-size="9.5" font-weight="700" fill="#8f1d6b">Sparkling</text>
+              <text x="294" y="144" text-anchor="middle" font-size="8.5" fill="#555555">Jul 10</text>
+
+              <line x1="214" y1="96" x2="270" y2="122" stroke="#8f1d6b" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#p3-push)"/>
+              <text x="166" y="152" text-anchor="middle" font-size="9.5" font-weight="700" fill="#8f1d6b">- Push other lakes apart</text>
+
+              <!-- Right: Hard vs Soft Weights -->
+              <rect x="372" y="12" width="336" height="174" rx="8" fill="#fafafa" stroke="#e2e2e2"/>
+              <text x="540" y="34" text-anchor="middle" font-size="11.5" font-weight="700" fill="#222222">Hard Labels vs. Weighted InfoNCE</text>
+
+              <!-- Hard mode bar -->
+              <text x="392" y="64" font-size="10" font-weight="700" fill="#555555">Hard mode:</text>
+              <rect x="470" y="50" width="90" height="22" rx="4" fill="#faf1f6" stroke="#8f1d6b"/>
+              <text x="515" y="65" text-anchor="middle" font-size="9.5" font-weight="700" fill="#8f1d6b">w = 0 (Diff lake)</text>
+              <rect x="572" y="50" width="116" height="22" rx="4" fill="#e8f1fb" stroke="#1772d0"/>
+              <text x="630" y="65" text-anchor="middle" font-size="9.5" font-weight="700" fill="#1772d0">w = 1 (Same lake)</text>
+
+              <!-- Soft weighted spectrum -->
+              <text x="392" y="108" font-size="10" font-weight="700" fill="#1772d0">Soft mode:</text>
+              <defs>
+                <linearGradient id="softGrad" x1="0" y1="0" x2="1" y2="0">
+                  <stop offset="0%" stop-color="#faf1f6"/>
+                  <stop offset="50%" stop-color="#f1f7fd"/>
+                  <stop offset="100%" stop-color="#1772d0"/>
+                </linearGradient>
+              </defs>
+              <rect x="392" y="118" width="296" height="16" rx="8" fill="url(#softGrad)" stroke="#c7d8ec"/>
+              <text x="392" y="152" font-size="9" font-weight="600" fill="#8f1d6b">0.0 (Opposite)</text>
+              <text x="540" y="152" text-anchor="middle" font-size="9" font-weight="600" fill="#555555">~0.5 (Similar DTW)</text>
+              <text x="688" y="152" text-anchor="end" font-size="9" font-weight="700" fill="#1772d0">1.0 (Exact)</text>
+              <text x="540" y="172" text-anchor="middle" font-size="9.5" fill="#555555">Cross-entropy weighted smoothly by pair affinity w</text>
+            </svg>
+            <figcaption>
+              <strong>Figure 2: Same-Lake Positives and Smooth Pair Weighting.</strong>
+              Instead of treating every pair of distinct lakes identically, Weighted InfoNCE can weight pair targets continuously using curve similarity.
+            </figcaption>
+          </figure>
+
+          <p>
+            Once pairwise target weights <code>w</code> are built, computing Weighted InfoNCE over L2-normalized site vectors is just 5 lines of PyTorch:
+          </p>
+
+<pre><code class="language-python">z = F.normalize(site_vec, dim=1)
+logits = (z @ z.T) / 0.1                              # cosine similarity / temperature
+log_probs = logits - torch.logsumexp(logits, dim=1, keepdim=True)
+w = w.masked_fill(torch.eye(z.size(0), dtype=torch.bool, device=z.device), 0.0)
+cl_loss = -(w * log_probs).sum() / w.sum().clamp_min(1e-8)</code></pre>
+        </div>
+
+        <div class="mod-block mod-dep">
+          <span class="mod-tag">Contrastive Sampling &middot; DDP Safe</span>
+          <h2 id="sampler-heading">3. Why Random Shuffling Fails (and Fixing a DDP Deadlock)</h2>
+          <p>
+            Wait - look at what happens in practice once same-lake windows become our positive pairs. Across 1,000+ simulated configurations and 15 real monitoring lakes, standard random shuffling (<code>DistributedSampler</code>) means a typical batch of 16 samples ends up containing 16 <em>completely different</em> lakes. That yields <strong>zero same-lake positive pairs</strong>, leaving the contrastive loss with nothing to pull together!
+          </p>
+          <p>
+            Our fix is <code>LakeBalancedBatchSampler</code>: we precompute each lake&rsquo;s positive pool and pack batches around <strong>anchor clusters</strong> (1 anchor + up to 4 same-lake positives per group, filling remaining slots from other lakes).
+          </p>
+
+          <figure class="post-figure">
+            <svg viewBox="0 0 720 198" role="img" aria-labelledby="p3-fig3-title p3-fig3-desc" xmlns="http://www.w3.org/2000/svg" style="font-family: 'Source Sans 3', 'Segoe UI', Helvetica, Arial, sans-serif;">
+              <title id="p3-fig3-title">Random Shuffling vs. LakeBalancedBatchSampler with Equalized DDP Ranks</title>
+              <desc id="p3-fig3-desc">Top track shows naive DistributedSampler starving batches of same-lake positives and creating mismatched batch counts across GPUs that hang DDP. Bottom track shows LakeBalancedBatchSampler grouping same-lake anchor clusters and padding per-rank indices to equal batch multiples.</desc>
+              <rect x="0" y="0" width="720" height="198" fill="#ffffff"/>
+
+              <rect x="12" y="12" width="696" height="80" rx="8" fill="#faf1f6" stroke="#8f1d6b" stroke-dasharray="4 3"/>
+              <text x="26" y="32" font-size="11.5" font-weight="700" fill="#8f1d6b">Naive Random Sampler across 1,000+ Lakes</text>
+
+              <rect x="26" y="44" width="28" height="28" rx="4" fill="#1772d0"/><text x="40" y="62" text-anchor="middle" font-size="9.5" font-weight="700" fill="#ffffff">L42</text>
+              <rect x="60" y="44" width="28" height="28" rx="4" fill="#2d7a4d"/><text x="74" y="62" text-anchor="middle" font-size="9.5" font-weight="700" fill="#ffffff">L9</text>
+              <rect x="94" y="44" width="28" height="28" rx="4" fill="#b45309"/><text x="108" y="62" text-anchor="middle" font-size="9.5" font-weight="700" fill="#ffffff">F17</text>
+              <rect x="128" y="44" width="28" height="28" rx="4" fill="#8f1d6b"/><text x="142" y="62" text-anchor="middle" font-size="9.5" font-weight="700" fill="#ffffff">M3</text>
+              <rect x="162" y="44" width="28" height="28" rx="4" fill="#0e7490"/><text x="176" y="62" text-anchor="middle" font-size="9.5" font-weight="700" fill="#ffffff">B8</text>
+              <rect x="196" y="44" width="28" height="28" rx="4" fill="#555555"/><text x="210" y="62" text-anchor="middle" font-size="9.5" font-weight="700" fill="#ffffff">C12</text>
+
+              <text x="242" y="62" font-size="10.5" font-weight="700" fill="#8f1d6b">0 same-lake pairs! + Uneven GPU steps &#8594; DDP hang</text>
+
+              <rect x="12" y="104" width="696" height="82" rx="8" fill="#f1f9f4" stroke="#2d7a4d" stroke-width="1.2"/>
+              <text x="26" y="124" font-size="11.5" font-weight="700" fill="#2d7a4d">LakeBalancedBatchSampler + Rank Padding</text>
+
+              <rect x="26" y="136" width="126" height="36" rx="5" fill="#e8f1fb" stroke="#1772d0"/>
+              <text x="89" y="158" text-anchor="middle" font-size="10" font-weight="700" fill="#1772d0">Lake A (1 + 4 pos)</text>
+
+              <rect x="160" y="136" width="126" height="36" rx="5" fill="#faf1f6" stroke="#8f1d6b"/>
+              <text x="223" y="158" text-anchor="middle" font-size="10" font-weight="700" fill="#8f1d6b">Lake B (1 + 4 pos)</text>
+
+              <rect x="294" y="136" width="126" height="36" rx="5" fill="#edf7f0" stroke="#2d7a4d"/>
+              <text x="357" y="158" text-anchor="middle" font-size="10" font-weight="700" fill="#2d7a4d">Lake C (1 + 4 pos)</text>
+
+              <rect x="432" y="136" width="262" height="36" rx="5" fill="#ffffff" stroke="#2d7a4d" stroke-dasharray="3 2"/>
+              <text x="563" y="158" text-anchor="middle" font-size="10" font-weight="600" fill="#2d7a4d">Wrapped to exact batch_size &#8594; Safe DDP</text>
+            </svg>
+            <figcaption>
+              <strong>Figure 3: Contrastive Batch Packing &amp; Distributed Sync Safety.</strong>
+              Packing anchor clusters ensures rich in-batch positive pairs, while padding each GPU&rsquo;s list to identical batch multiples prevents multi-GPU hangs.
+            </figcaption>
+          </figure>
+
+          <p>
+            That padding step turned out to be essential on multi-GPU runs: because some field lakes have only 13 windows while simulations have thousands, uneven batch assembly originally caused GPU 0 and GPU 1 to yield different step counts per epoch - hanging NCCL barriers at the end of epoch 1. Padding every GPU&rsquo;s index slice to exact multiples of <code>batch_size</code> fixed the deadlock in 3 lines:
+          </p>
+
+<pre><code class="language-python">needed = (-len(rank_indices)) % self.batch_size
+if needed &gt; 0:
+    rank_indices.extend(rank_indices[:needed])</code></pre>
+        </div>
+
+        <div class="mod-block mod-tim">
+          <span class="mod-tag">Warmup &amp; EMA Scaling</span>
+          <h2 id="ema-loss-heading">4. Keeping Contrastive Loss From Overpowering Forecasting</h2>
+          <p>
+            Even with clean positive pairs, joint optimization hits an immediate scale mismatch: predictive forecasting NLL starts high and falls steeply over the first epoch as the model learns basic temperature physics, whereas InfoNCE stays relatively flat around $\log(\text{batch size})$. Keeping a fixed contrastive weight lets InfoNCE overwhelm gradients early on before weather dynamics form.
+          </p>
+
+          <figure class="post-figure">
+            <svg viewBox="0 0 720 192" role="img" aria-labelledby="p3-fig4-title p3-fig4-desc" xmlns="http://www.w3.org/2000/svg" style="font-family: 'Source Sans 3', 'Segoe UI', Helvetica, Arial, sans-serif;">
+              <title id="p3-fig4-title">Unscaled Fixed Weight vs. Cosine Warmup and EMA Scaling</title>
+              <desc id="p3-fig4-desc">Left compares fixed contrastive weight hijacking early training against forecasting loss. Right shows 3-epoch cosine warmup combined with EMA adaptive scaling tracking half the magnitude of forecasting loss smoothly.</desc>
+              <rect x="0" y="0" width="720" height="192" fill="#ffffff"/>
+
+              <!-- Left: Unscaled Loss Mismatch -->
+              <rect x="12" y="12" width="336" height="168" rx="8" fill="#faf1f6" stroke="#8f1d6b" stroke-dasharray="4 3"/>
+              <text x="180" y="34" text-anchor="middle" font-size="11.5" font-weight="700" fill="#8f1d6b">Fixed Weight: Early Gradient Fight</text>
+
+              <line x1="46" y1="146" x2="322" y2="146" stroke="#888888" stroke-width="1.1"/>
+              <line x1="46" y1="48" x2="46" y2="146" stroke="#888888" stroke-width="1.1"/>
+              <text x="184" y="164" text-anchor="middle" font-size="9.5" fill="#555555">Training Steps (Epochs 0..5)</text>
+
+              <!-- High flat InfoNCE -->
+              <path d="M 52 72 Q 160 76 314 78" fill="none" stroke="#8f1d6b" stroke-width="2.4"/>
+              <text x="180" y="64" text-anchor="middle" font-size="9.5" font-weight="700" fill="#8f1d6b">Unscaled InfoNCE (~log B) dominates!</text>
+
+              <!-- Plunging forecast loss -->
+              <path d="M 52 54 Q 100 112 314 134" fill="none" stroke="#1772d0" stroke-width="2" stroke-dasharray="4 3"/>
+              <text x="234" y="124" text-anchor="middle" font-size="9" fill="#1772d0">Forecast NLL drops fast</text>
+
+              <!-- Right: Warmup + EMA -->
+              <rect x="372" y="12" width="336" height="168" rx="8" fill="#fffaf2" stroke="#b45309"/>
+              <text x="540" y="34" text-anchor="middle" font-size="11.5" font-weight="700" fill="#b45309">LakeFM: 3-Epoch Warmup + EMA Balance</text>
+
+              <line x1="406" y1="146" x2="682" y2="146" stroke="#888888" stroke-width="1.1"/>
+              <line x1="406" y1="48" x2="406" y2="146" stroke="#888888" stroke-width="1.1"/>
+              <text x="544" y="164" text-anchor="middle" font-size="9.5" fill="#555555">Training Steps (Warmup first, then EMA ~0.5x)</text>
+
+              <!-- Forecast NLL -->
+              <path d="M 412 56 Q 465 96 674 114" fill="none" stroke="#1772d0" stroke-width="2.3"/>
+              <text x="598" y="98" text-anchor="middle" font-size="9.5" font-weight="700" fill="#1772d0">Forecasting leads early</text>
+
+              <!-- Ramping EMA-balanced CL term -->
+              <path d="M 412 144 C 460 144, 495 124, 540 124 L 674 128" fill="none" stroke="#2d7a4d" stroke-width="2.4"/>
+              <text x="536" y="140" text-anchor="middle" font-size="9.5" font-weight="700" fill="#2d7a4d">Warmup + EMA tracks ~0.5x loss</text>
+            </svg>
+            <figcaption>
+              <strong>Figure 4: Pacing Contrastive Learning Against Forecasting Loss.</strong>
+              Warming up for 3 epochs lets temporal tokens organize first, while an exponential moving average scales contrastive gradients smoothly thereafter.
+            </figcaption>
+          </figure>
+
+          <p>
+            A 5-line update computes both the smooth cosine ramp and the running EMA target scale (<code>0.9</code> momentum toward half the current forecasting loss magnitude, clamped safely between <code>0.01</code> and <code>2.0</code>):
+          </p>
+
+<pre><code class="language-python">self.cl_loss_ema = cl_loss.item() if self.cl_loss_ema is None else (
+    0.9 * self.cl_loss_ema + 0.1 * cl_loss.item()
+)
+adaptive_w = max(0.01, min(2.0, self.lake_weight * (0.5 * forecast_loss.item() / (self.cl_loss_ema + 1e-8))))
+warmup_w = 0.5 * (1 - math.cos(math.pi * epoch / 3)) if epoch &lt; 3 else 1.0
+total_loss = forecast_loss + (adaptive_w * warmup_w) * cl_loss</code></pre>
+
+          <p>
+            Ablating contrastive learning completely degrades zero-shot forecasting accuracy on 5 out of 6 unseen test lakes - worsening MSE on BARC (<code>~0.97 &rarr; ~1.39</code>), GL4 (<code>~1.05 &rarr; ~1.32</code>), and SUGG (<code>~0.65 &rarr; ~0.81</code>).
+          </p>
+        </div>
+
+        <section aria-labelledby="tsne-gallery-heading">
+          <h2 id="tsne-gallery-heading">5. What the Decoupled Latent Spaces Actually Capture</h2>
+          <p>
+            Projecting the learned representations with t-SNE confirms that LakeFM organizes real-world hydrology, seasonal dynamics, and even hidden simulation physics without seeing geographic labels or simulator parameters:
+          </p>
+
+          <figure class="post-figure">
+            <img src="../images/blog/tsne_static_lakes.png" alt="t-SNE projection of LakeFM static site fingerprints colored by US state and shaped by hydrologic regime">
+            <figcaption>
+              <strong>Figure 5: Site Fingerprints Across Real Monitoring Lakes.</strong>
+              Virginia reservoirs (<code>FCR</code>, <code>BVR</code>) group tightly on the left, Florida seepage lakes (<code>BARC</code>, <code>SUGG</code>) pair at the bottom, northern seepage sites cluster on the right, and high-latitude/alpine lakes (<code>TOOK</code>, <code>TR</code>, <code>GL4</code>) occupy the upper boundary.
+            </figcaption>
+          </figure>
+
+          <figure class="post-figure">
+            <img src="../images/blog/tsne_five_lakes.png" alt="2018 seasonal temporal trajectories across five Wisconsin lakes showing eutrophic drainage lakes separate from oligotrophic seepage lakes">
+            <figcaption>
+              <strong>Figure 6: Temporal Dynamics Trajectories Across Five Wisconsin Lakes (2018).</strong>
+              Southern eutrophic drainage lakes (<code>MO</code>, <code>ME</code> in blue) trace synchronized spring-to-autumn arcs cleanly separated from northern oligotrophic seepage (<code>BM</code>, <code>SP</code> in orange) and mesotrophic drainage lakes (<code>AL</code> in green).
+            </figcaption>
+          </figure>
+
+          <figure class="post-figure">
+            <img src="../images/blog/tsne_w_p_cyano.png" alt="t-SNE projection of 900 unseen FCR simulation lakes colored smoothly by latent cyanobacteria preference parameter w_p_cyano">
+            <figcaption>
+              <strong>Figure 7: Recovering Unseen Simulation Physics (900 Held-Out Lakes).</strong>
+              Without ever observing simulator tuning knobs, LakeFM&rsquo;s site fingerprints arrange 900 unseen simulations smoothly along the continuous cyanobacteria growth parameter from $+1$ (left, yellow) to $-1$ (right, purple).
+            </figcaption>
+          </figure>
+        </section>
+
+        <aside class="post-callout" aria-labelledby="takeaway-heading">
+          <h2 id="takeaway-heading">Takeaway</h2>
+          <p>
+            Jointly learning global site traits and local temporal forecasts comes down to three practical design rules:
+          </p>
+          <ol>
+            <li><strong>Decouple the readout streams:</strong> One bottleneck cannot simultaneously stay invariant across seasons for identity and vary sharply across weather shifts for forecasting.</li>
+            <li><strong>Build positive batches intentionally (and pad DDP ranks evenly):</strong> Uniform shuffling starves contrastive batches across large site catalogs, while unbalanced samplers hang multi-GPU training unless rank sizes match.</li>
+            <li><strong>Gate InfoNCE with warmup + EMA:</strong> Let forecasting shape token semantics first, then scale contrastive loss dynamically to avoid gradient domination.</li>
+          </ol>
+        </aside>
+
+        <p class="post-note">
+          In Part 4, we&rsquo;ll follow the dynamics stream into the cross-attention decoder, explain how Student-t tail heads survive algal-bloom outliers, and cover distributed training across real and simulated lakes.
+        </p>
+      </article>
+
+      <nav class="post-nav" aria-label="Post navigation">
+        <a href="lakefm-bts-2-structured-attention.html">&larr; Part 2: Structured Attention</a>
+        <span>Read the paper: <a href="https://arxiv.org/pdf/2606.11268">LakeFM (KDD 2026)</a> &middot; <a href="lakefm-bts-4-decoder-scaling.html">Part 4: Decoder &amp; Scaling &rarr;</a></span>
+      </nav>
+    </main>
+
+    <script src="https://cdn.jsdelivr.net/npm/prismjs@1.29.0/prism.min.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/prismjs@1.29.0/components/prism-python.min.js" crossorigin="anonymous"></script>
+  </body>
+</html>

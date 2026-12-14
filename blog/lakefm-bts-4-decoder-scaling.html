@@ -1,0 +1,416 @@
+<!DOCTYPE HTML>
+<html lang="en">
+  <head>
+    <meta http-equiv="Content-Type" content="text/html; charset=UTF-8">
+    <title>Part 4: Arbitrary-Grid Decoding, Student-t Tails, and Scaling to 1.5M Windows - Abhilash Neog</title>
+    <meta name="author" content="Abhilash Neog">
+    <meta name="description" content="How LakeFM forecasts arbitrary irregular depth-time coordinates using cross-attention queries, per-variate Student-t tails with stop-grad stabilization, and distributed H200 training.">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <link rel="canonical" href="https://abhilash-neog.github.io/blog/lakefm-bts-4-decoder-scaling.html">
+    <link rel="shortcut icon" href="../images/favicon/favicon.ico" type="image/x-icon">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Source+Sans+3:ital,wght@0,400;0,600;0,700;1,400&family=Source+Serif+4:opsz,wght@8..60,500;8..60,600&display=swap" rel="stylesheet">
+    <link rel="stylesheet" type="text/css" href="../stylesheet.css">
+
+    <!-- KaTeX -->
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" crossorigin="anonymous">
+    <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js" crossorigin="anonymous"></script>
+    <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js" crossorigin="anonymous"
+      onload="renderMathInElement(document.body, {
+        delimiters: [
+          {left: '$$', right: '$$', display: true},
+          {left: '$', right: '$', display: false}
+        ],
+        throwOnError: false
+      });"></script>
+
+    <!-- Prism.js -->
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/prismjs@1.29.0/themes/prism.min.css" crossorigin="anonymous">
+
+    <!-- GoatCounter Analytics -->
+    <script data-goatcounter="https://humblefool008.goatcounter.com/count"
+        async src="//gc.zgo.at/count.js"></script>
+  </head>
+
+  <body>
+    <main class="post-page">
+      <a class="post-back" href="../index.html">&larr; Back to Home</a>
+
+      <article class="post-article">
+        <header class="post-header">
+          <h1>Part 4: Arbitrary-Grid Decoding, Student-t Tails, and Scaling Up</h1>
+          <p class="post-meta">
+            <span><b>Series:</b> Research BTS (<a href="https://arxiv.org/pdf/2606.11268">LakeFM, KDD 2026</a>)</span>
+            <span class="meta-sep" aria-hidden="true">&middot;</span>
+            <span><b>Read time:</b> ~7 min</span>
+          </p>
+        </header>
+
+        <p>
+          In <a href="lakefm-bts-3-contrastive-decoupling.html">Part 3</a>, our encoder separated static site identity from temporal water-column dynamics. Now we reach the final three systems challenges:
+        </p>
+        <ul>
+          <li><strong>No fixed horizon grid:</strong> Future measurements on an unseen lake never arrive on a uniform $H$-step matrix - shallow sensors log daily while chlorophyll arrives two weeks later.</li>
+          <li><strong>Extreme biological spikes:</strong> Sudden algal blooms and hypoxic crashes produce heavy-tailed spikes where standard Gaussian or MSE objectives destabilize gradients.</li>
+          <li><strong>Scarce field windows (~4,000 real windows):</strong> While the full LakeBeD-US archive catalogs 500M+ entries across high-frequency buoys, LakeFM pretrains strictly on the sparse <strong>low-frequency daily subset</strong> (<code>3,990</code> training windows across 15 lakes, some with as few as 13 windows), paired with 1,004 process-based simulations (<code>~1.48M</code> windows total).</li>
+        </ul>
+        <p>
+          In this final post of the series, we trace <a href="https://arxiv.org/pdf/2606.11268">LakeFM&rsquo;s</a> query-based cross-attention decoder, its heavy-tailed Student-$t$ prediction head, and the distributed engineering behind multi-GPU training.
+        </p>
+
+        <div class="mod-block mod-val">
+          <span class="mod-tag">Arbitrary Queries</span>
+          <h2 id="query-decoder-heading">1. Query-Based Cross-Attention Decoding</h2>
+          <p>
+            Most forecasting models append a fixed linear layer mapping the encoder summary directly to $H$ future steps. That breaks the moment we query an irregular depth (<code>1.7m</code> today, <code>4.2m</code> tomorrow) or an asynchronous schedule.
+          </p>
+          <p>
+            Instead, LakeFM embeds future query coordinates <code>(time, var, depth)</code> <strong>without any observed value</strong>, projects them into target queries, and passes them through a 12-layer cross-attention decoder reading our temporal dynamics stream:
+          </p>
+
+<pre><code class="language-python">q_meta = self.token_embed(None, tgt_dep, tgt_time, tgt_var, include_value=False)
+queries = self.query_proj(q_meta)
+dec_out = self.decoder(tgt=queries, memory=dynamics_tokens, ...)</code></pre>
+
+          <ol>
+            <li><strong>Target self-attention:</strong> Let queries across different depths and variables stay physically consistent with one another using the same elapsed-day Partial RoPE and same/cross-variable biases from <a href="lakefm-bts-2-structured-attention.html">Part 2</a>.</li>
+            <li><strong>Context cross-attention:</strong> Pull relevant history from the temporal dynamics stream across any horizon length or unseen depth profile, zero-shot.</li>
+          </ol>
+
+          <figure class="post-figure">
+            <svg viewBox="0 0 720 218" role="img" aria-labelledby="p4-fig1-title p4-fig1-desc" xmlns="http://www.w3.org/2000/svg" style="font-family: 'Source Sans 3', 'Segoe UI', Helvetica, Arial, sans-serif;">
+              <title id="p4-fig1-title">Coordinate-Query Cross-Attention Decoder and Stop-Grad Student-t Head</title>
+              <desc id="p4-fig1-desc">Value-less target metadata queries (time, var, depth) enter a cross-attention decoder attending to the encoder dynamics stream, then split into loc, scale, and dof heads, while variable embeddings pass through a stop-gradient gate into the Student-t tail-weight base.</desc>
+              <defs>
+                <marker id="p4-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+                  <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#1772d0"/>
+                </marker>
+                <marker id="p4-plum" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+                  <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#8f1d6b"/>
+                </marker>
+              </defs>
+
+              <rect x="0" y="0" width="720" height="218" fill="#ffffff"/>
+
+              <!-- Top Left: Value-less Queries -->
+              <rect x="14" y="20" width="174" height="58" rx="6" fill="#f1f7fd" stroke="#1772d0" stroke-width="1.2"/>
+              <text x="101" y="44" text-anchor="middle" font-size="11.5" font-weight="700" fill="#1772d0">Target Queries (No value)</text>
+              <text x="101" y="62" text-anchor="middle" font-size="10" fill="#555555">(time, var, depth) &#8594; query_proj</text>
+
+              <!-- Bottom Left: Context Dynamics -->
+              <rect x="14" y="136" width="174" height="58" rx="6" fill="#fafafa" stroke="#444444" stroke-width="1.2"/>
+              <text x="101" y="160" text-anchor="middle" font-size="11.5" font-weight="700" fill="#222222">Dynamics Stream</text>
+              <text x="101" y="178" text-anchor="middle" font-size="10" fill="#555555">Keys &amp; Values from context</text>
+
+              <!-- Arrows into Decoder -->
+              <path d="M 188 49 C 218 49, 224 88, 250 88" fill="none" stroke="#1772d0" stroke-width="1.7" marker-end="url(#p4-blue)"/>
+              <path d="M 188 165 C 218 165, 224 126, 250 126" fill="none" stroke="#1772d0" stroke-width="1.7" marker-end="url(#p4-blue)"/>
+
+              <!-- Middle: 12-Layer Decoder -->
+              <rect x="256" y="44" width="172" height="126" rx="7" fill="#1772d0"/>
+              <text x="342" y="76" text-anchor="middle" font-size="12.5" font-weight="700" fill="#ffffff">Cross-Attn Decoder</text>
+              <text x="342" y="96" text-anchor="middle" font-size="10" fill="#e8f1fb">Self-Attn among queries</text>
+              <text x="342" y="114" text-anchor="middle" font-size="10" fill="#e8f1fb">+ Cross-Attn to context</text>
+              <rect x="272" y="128" width="140" height="28" rx="4" fill="#ffffff" fill-opacity="0.16"/>
+              <text x="342" y="146" text-anchor="middle" font-size="9.5" font-weight="600" fill="#ffffff">Partial RoPE + Var Bias</text>
+
+              <!-- Arrows out to 3 Student-t Heads -->
+              <line x1="428" y1="74" x2="478" y2="46" stroke="#1772d0" stroke-width="1.5" marker-end="url(#p4-blue)"/>
+              <line x1="428" y1="107" x2="478" y2="107" stroke="#1772d0" stroke-width="1.5" marker-end="url(#p4-blue)"/>
+              <line x1="428" y1="140" x2="478" y2="168" stroke="#8f1d6b" stroke-width="1.5" marker-end="url(#p4-plum)"/>
+
+              <!-- Loc Head -->
+              <rect x="484" y="20" width="220" height="44" rx="5" fill="#fafafa" stroke="#d0d0d0"/>
+              <text x="498" y="40" font-size="11" font-weight="700" fill="#222222">Location (&#956;)</text>
+              <text x="498" y="55" font-size="9.5" fill="#555555">Point prediction head</text>
+
+              <!-- Scale Head -->
+              <rect x="484" y="84" width="220" height="44" rx="5" fill="#fafafa" stroke="#d0d0d0"/>
+              <text x="498" y="104" font-size="11" font-weight="700" fill="#222222">Scale (&#963; &#8712; [1e-3, 2.0])</text>
+              <text x="498" y="119" font-size="9.5" fill="#555555">Clamped softplus dispersion</text>
+
+              <!-- Hybrid DoF Head + stop_grad -->
+              <rect x="484" y="146" width="220" height="58" rx="5" fill="#faf1f6" stroke="#8f1d6b" stroke-width="1.2"/>
+              <text x="498" y="166" font-size="11" font-weight="700" fill="#8f1d6b">Tail DoF (&#957; &#8712; [2.1, 100])</text>
+              <text x="498" y="182" font-size="9.5" fill="#222222">detached var embed + context adj</text>
+              <text x="498" y="196" font-size="9" font-weight="600" fill="#8f1d6b">stop_grad shields var lookup</text>
+            </svg>
+            <figcaption>
+              <strong>Figure 1: Query Cross-Attention &amp; Hybrid Student-$t$ Heads.</strong>
+              Because queries carry only target coordinates <code>(time, var, depth)</code>, LakeFM predicts probability distributions for arbitrary sparse coordinates in parallel while stopping tail-shape gradients from distorting shared variable embeddings.
+            </figcaption>
+          </figure>
+
+          <div class="alt-note">
+            <strong>Alternatives:</strong> Autoregressive token-by-token decoding requires slow sequential passes and accumulates drift across missing depths, while fixed multi-horizon linear heads fail whenever evaluation stations add or move sensors.
+          </div>
+        </div>
+
+        <div class="mod-block mod-var">
+          <span class="mod-tag">Probabilistic Output</span>
+          <h2 id="student-t-heading">2. Heavy-Tailed Student-$t$ Heads with Learned Per-Variate $\nu$</h2>
+          <p>
+            Water temperature shifts slowly under thermodynamic inertia, whereas chlorophyll-a blooms and storm runoff can spike several standard deviations in hours. Under Gaussian NLL or MSE loss, a single algal bloom spike pulls gradients aggressively across the batch, forcing the model either to overfit noise or inflate uncertainty everywhere.
+          </p>
+          <p>
+            LakeFM models every target observation with a <strong>Student-$t$ distribution</strong> whose degrees of freedom $\nu$ combine a per-variable base (from a detached variable lookup vector) with a context-aware adjustment from the decoder:
+          </p>
+          <p>$$\nu = \text{clamp}\!\Big(\text{softplus}\big(\text{base}(\text{detach}[\text{var\_embed}]) + \text{context\_adj}\big) + 2.1,\;\; 2.1,\;\; 100.0\Big)$$</p>
+
+<pre><code class="language-python">scale = torch.clamp(F.softplus(self.scale_head(dec_out)) + 1e-3, 1e-3, 2.0)
+var_emb = self.var_id_embed(tgt_var).detach()         # shield shared lookup from tail grads
+df_raw = self.df_base_projector(var_emb) + self.dof_head(dec_out)
+df = torch.clamp(F.softplus(df_raw) + 2.1, 2.1, 100.0) # df &gt; 2 keeps variance finite
+
+dist = StudentT(df=df, loc=loc, scale=scale)
+nll = (-dist.log_prob(targets) * tgt_pad).sum() / tgt_pad.sum().clamp_min(1)</code></pre>
+
+          <p>
+            Three small implementation guardrails proved critical here:
+          </p>
+          <ul>
+            <li><strong>Why $+ 2.1$?</strong> A Student-$t$ distribution has finite variance $\frac{\nu}{\nu-2}\sigma^2$ only when $\nu > 2$. Clamping at <code>2.1</code> keeps both variance and CRPS Monte Carlo sampling well-behaved.</li>
+            <li><strong>Why detach the variable embedding?</strong> Stopping gradients before the base projector shields the shared variable lookup table (used by encoder attention) from noisy tail-shape updates.</li>
+            <li><strong>Weak regularization priors:</strong> Tiny $10^{-4}$ L2 penalties toward $\nu = 5.0$ and $\log \sigma = 0$ prevent $\nu$ from drifting silently toward infinity (turning back into a Gaussian) or shrinking scale to zero.</li>
+          </ul>
+
+          <div class="widget-card" id="student-widget">
+            <div class="widget-title">Interactive Explorer: Student-$t$ $\nu$ Tail Weight &amp; Outlier Gradients</div>
+            <p class="widget-sub">
+              Compare LakeFM&rsquo;s Student-$t$ against a Gaussian of equal scale $\sigma$ using the model&rsquo;s exact bounds ($\nu \in [2.1, 100]$, $\sigma \in [0.05, 2.0]$). Drag the outlier residual $|y - \mu|$ up to simulate an algal-bloom spike and watch how Student-$t$ caps gradient shock!
+            </p>
+            <div class="widget-controls">
+              <div class="widget-btn-group" role="group" aria-label="Variable presets">
+                <button type="button" class="widget-btn is-active" data-stpreset="bio">Chla Bloom (&#957;=2.6)</button>
+                <button type="button" class="widget-btn" data-stpreset="init">Model Init (&#957;=3.41)</button>
+                <button type="button" class="widget-btn" data-stpreset="prior">Prior Target (&#957;=5.0)</button>
+                <button type="button" class="widget-btn" data-stpreset="deep">Deep Temp (&#957;=35.0)</button>
+              </div>
+              <div class="widget-slider-wrap">
+                <label for="slider-nu"><code>&nu;</code>:</label>
+                <input id="slider-nu" type="range" min="2.1" max="50" step="0.1" value="2.6">
+                <strong id="val-nu">2.6</strong>
+              </div>
+              <div class="widget-slider-wrap">
+                <label for="slider-sigma"><code>&sigma;</code>:</label>
+                <input id="slider-sigma" type="range" min="0.15" max="1.5" step="0.05" value="0.35">
+                <strong id="val-sigma">0.35</strong>
+              </div>
+              <div class="widget-slider-wrap">
+                <label for="slider-res">Outlier <code>|y-&mu;|</code>:</label>
+                <input id="slider-res" type="range" min="0" max="4.5" step="0.1" value="2.8">
+                <strong id="val-res">2.8</strong>
+              </div>
+            </div>
+            <svg id="student-svg" viewBox="0 0 740 248" role="img" aria-label="Student-t versus Gaussian probability density comparison" style="font-family: 'Source Sans 3', 'Segoe UI', Helvetica, Arial, sans-serif;"></svg>
+            <div class="widget-stats" id="student-stats"></div>
+          </div>
+
+          <p>
+            Both empirical ablations and physical consistency tests confirm this design: dropping variate-wise degrees of freedom degrades OOD MSE on 5 out of 6 unseen lakes (e.g., BARC <code>~0.97 &rarr; ~1.66</code>, SUGG <code>~0.65 &rarr; ~1.39</code>), while switching to Gaussian NLL (<code>~2.78</code>) or deterministic MSE (<code>~2.81</code>) breaks badly on outlier-heavy lakes. Across 100 unseen simulated lakes, LakeFM also cuts physically impossible thermal stratification inversions down to <strong>0.0%&ndash;8.7%</strong> (beating Chronos 2&rsquo;s <code>9.1%&ndash;13.7%</code> on <strong>100%</strong> of lakes and iTransformer on <strong>98%</strong>) while beating iTransformer on <strong>97%</strong> of lakes on the Beer-Lambert chlorophyll-vs-light-attenuation relationship ($R^2 \approx 0.90\text{--}0.95$).
+          </p>
+        </div>
+
+        <div class="mod-block mod-dep">
+          <span class="mod-tag">Systems Scaling</span>
+          <h2 id="scaling-heading">3. Distributed Training Across Sparse Real Data &amp; 1.5M Windows</h2>
+          <p>
+            Although the LakeBeD-US catalog holds over 500M raw entries when including high-frequency buoys, LakeFM trains exclusively on the sparse low-frequency (daily) field records across 21 US lakes - which leaves just <strong>3,990 training windows</strong> across the 15 training sites. To scale pretraining up to ~1.48M windows, we pair that tiny real-world core with 4 WQHansonSim lakes (<code>29,044</code> windows) and 1,000 GLM-AED FCR simulations (<code>1,448,000</code> windows; or <code>177,834</code> total windows in our 100-FCR H200 ablation). Keeping multi-GPU runs fast and stable boiled down to four engineering choices:
+          </p>
+          <ul>
+            <li><strong>Epoch-level dynamic window cycling:</strong> Instead of fixing one context/horizon pair, each epoch cycles <code>(ctx, horizon)</code> spans across <code>[[14,14], [21,14], [30,14], [30,21], [30,30]]</code> so attention sees wide token-length variation without recompiling fixed heads.</li>
+            <li><strong>Precision &amp; step accumulation:</strong> Enabled <code>TF32</code> matrix math alongside <code>torch.autocast</code> + <code>GradScaler</code>, <code>accum_iter = 4</code> gradient accumulation, and <code>clip_grad_norm_(1.0)</code> after <code>scaler.unscale_</code>.</li>
+            <li><strong>DDP graph discipline:</strong> Wrapped DDP with <code>find_unused_parameters=True</code> and guarded rank-0 validation plotting inside <code>no_sync()</code> so workers never time out waiting on collective sync:</li>
+          </ul>
+
+<pre><code class="language-python">if rank == 0 and should_plot:
+    with self.model.no_sync():
+        self._run_val_plots(val_batch)</code></pre>
+
+          <ul>
+            <li><strong>Zero-stall host feeding:</strong> Paired <code>pin_memory=True</code>, <code>persistent_workers=True</code>, <code>prefetch_factor=4</code>, and <code>fork</code> workers so variable-length irregular collation stays ahead of H200 compute (~1.5 hours per epoch across <code>5,558</code> batches in the 100-FCR run).</li>
+          </ul>
+          <p>
+            Overall across the full KDD 2026 benchmark, LakeFM achieves a mean forecasting rank of <strong>1.86 MSE / 1.54 MAE</strong> on 15 in-distribution lakes and <strong>2.17 MSE / 2.33 MAE</strong> zero-shot on 6 completely unseen out-of-distribution lakes (reaching rank <strong>1.33</strong> on OOD dissolved oxygen).
+          </p>
+        </div>
+
+        <aside class="post-callout" aria-labelledby="takeaway-heading">
+          <h2 id="takeaway-heading">Series Wrap-Up</h2>
+          <p>
+            Across Parts 1&ndash;4, building a foundation model for messy real-world sensors came down to aligning architecture directly with physical irregularity:
+          </p>
+          <ol>
+            <li><strong>Sparse coordinates + pre-layer zero shielding</strong> eliminate 65% empty grid compute without mixed-precision NaNs (Part 1).</li>
+            <li><strong>Elapsed-day Partial RoPE + binary variable bias</strong> keep flat token streams physically structured (Part 2).</li>
+            <li><strong>Balanced contrastive batches + EMA warmup</strong> separate timeless site traits from transient weather cleanly (Part 3).</li>
+            <li><strong>Coordinate-query decoding + Student-$t$ tails</strong> generalize to arbitrary unseen grids while staying calm on biological extremes (Part 4).</li>
+          </ol>
+        </aside>
+      </article>
+
+      <nav class="post-nav" aria-label="Post navigation">
+        <a href="lakefm-bts-3-contrastive-decoupling.html">&larr; Part 3: Contrastive Decoupling</a>
+        <span>Read the paper: <a href="https://arxiv.org/pdf/2606.11268">LakeFM (KDD 2026)</a> &middot; <a href="https://abhilash-neog.github.io/lakefm.github.io/">Project Page</a> &middot; <a href="../index.html">Home</a></span>
+      </nav>
+    </main>
+
+    <script src="https://cdn.jsdelivr.net/npm/prismjs@1.29.0/prism.min.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/prismjs@1.29.0/components/prism-python.min.js" crossorigin="anonymous"></script>
+    <script>
+      (function () {
+        // Lanczos log-gamma approximation accurate to >1e-12
+        function logGamma(z) {
+          var p = [
+            676.5203681218851, -1259.1392167224028, 771.32342877765313,
+            -176.61502916214059, 12.507343278686905, -0.13857109526572012,
+            9.9843695780195716e-6, 1.5056327351493116e-7
+          ];
+          if (z < 0.5) return Math.log(Math.PI) - Math.log(Math.sin(Math.PI * z)) - logGamma(1 - z);
+          z -= 1;
+          var x = 0.99999999999980993;
+          for (var i = 0; i < p.length; i++) x += p[i] / (z + i + 1);
+          var t = z + p.length - 0.5;
+          return 0.5 * Math.log(2 * Math.PI) + (z + 0.5) * Math.log(t) - t + Math.log(x);
+        }
+
+        function studentPdf(x, sigma, nu) {
+          var z = x / sigma;
+          var logC = logGamma((nu + 1) / 2) - logGamma(nu / 2) - 0.5 * Math.log(nu * Math.PI) - Math.log(sigma);
+          return Math.exp(logC - ((nu + 1) / 2) * Math.log(1 + (z * z) / nu));
+        }
+
+        function normalPdf(x, sigma) {
+          var z = x / sigma;
+          return Math.exp(-0.5 * z * z) / (Math.sqrt(2 * Math.PI) * sigma);
+        }
+
+        var stPresets = {
+          bio: { nu: 2.6, sigma: 0.35, res: 2.8 },
+          init: { nu: 3.4, sigma: 0.30, res: 2.4 },
+          prior: { nu: 5.0, sigma: 0.40, res: 2.2 },
+          deep: { nu: 35.0, sigma: 0.35, res: 2.8 }
+        };
+
+        var state = { nu: 2.6, sigma: 0.35, res: 2.8 };
+        var sNu = document.getElementById("slider-nu");
+        var sSig = document.getElementById("slider-sigma");
+        var sRes = document.getElementById("slider-res");
+        var vNu = document.getElementById("val-nu");
+        var vSig = document.getElementById("val-sigma");
+        var vRes = document.getElementById("val-res");
+        var btns = document.querySelectorAll("[data-stpreset]");
+        var svg = document.getElementById("student-svg");
+        var statsEl = document.getElementById("student-stats");
+
+        function render() {
+          vNu.textContent = state.nu.toFixed(1);
+          vSig.textContent = state.sigma.toFixed(2);
+          vRes.textContent = state.res.toFixed(1);
+          sNu.value = state.nu.toFixed(1);
+          sSig.value = state.sigma.toFixed(2);
+          sRes.value = state.res.toFixed(1);
+
+          var xMin = -4.5, xMax = 4.5;
+          var left = 60, right = 716, top = 28, bottom = 204;
+          var w = right - left, h = bottom - top;
+
+          var peak = Math.max(normalPdf(0, state.sigma), studentPdf(0, state.sigma, state.nu));
+          var yMax = peak * 1.12;
+
+          function toPxX(x) { return left + ((x - xMin) / (xMax - xMin)) * w; }
+          function toPxY(y) { return bottom - (y / yMax) * h; }
+
+          var ptsN = [], ptsT = [], areaT = [toPxX(xMin).toFixed(1) + "," + bottom];
+          var steps = 120;
+          for (var i = 0; i <= steps; i++) {
+            var x = xMin + (i / steps) * (xMax - xMin);
+            var px = toPxX(x).toFixed(1);
+            var pyN = toPxY(normalPdf(x, state.sigma)).toFixed(1);
+            var pyT = toPxY(studentPdf(x, state.sigma, state.nu)).toFixed(1);
+            ptsN.push(px + "," + pyN);
+            ptsT.push(px + "," + pyT);
+            areaT.push(px + "," + pyT);
+          }
+          areaT.push(toPxX(xMax).toFixed(1) + "," + bottom);
+
+          var resX = toPxX(state.res);
+          var tAtRes = studentPdf(state.res, state.sigma, state.nu);
+          var nAtRes = normalPdf(state.res, state.sigma);
+
+          var parts = [];
+          parts.push('<rect x="0" y="0" width="740" height="248" fill="#ffffff"/>');
+          parts.push('<polygon points="' + areaT.join(" ") + '" fill="rgba(23,114,208,0.10)"/>');
+
+          // Axes
+          parts.push('<line x1="' + left + '" y1="' + bottom + '" x2="' + right + '" y2="' + bottom + '" stroke="#444444" stroke-width="1.2"/>');
+          parts.push('<line x1="' + toPxX(0) + '" y1="' + top + '" x2="' + toPxX(0) + '" y2="' + bottom + '" stroke="#e0e0e0" stroke-width="1"/>');
+
+          [-4, -3, -2, -1, 0, 1, 2, 3, 4].forEach(function (tick) {
+            var tx = toPxX(tick);
+            parts.push('<text x="' + tx.toFixed(1) + '" y="' + (bottom + 16) + '" text-anchor="middle" font-size="10" fill="#555555">' + (tick > 0 ? "+" + tick : tick) + '</text>');
+          });
+          parts.push('<text x="' + ((left + right) / 2) + '" y="238" text-anchor="middle" font-size="10.5" font-weight="600" fill="#222222">Prediction Error (y - &mu;)</text>');
+          parts.push('<text x="20" y="' + ((top + bottom) / 2) + '" text-anchor="middle" font-size="10.5" font-weight="600" fill="#222222" transform="rotate(-90 20 ' + ((top + bottom) / 2) + ')">Density</text>');
+
+          // Gaussian dashed curve + Student-t solid curve
+          parts.push('<polyline points="' + ptsN.join(" ") + '" fill="none" stroke="#8f1d6b" stroke-width="2" stroke-dasharray="5 4"/>');
+          parts.push('<polyline points="' + ptsT.join(" ") + '" fill="none" stroke="#1772d0" stroke-width="2.6"/>');
+
+          // Outlier spike line + dots
+          parts.push('<line x1="' + resX.toFixed(1) + '" y1="' + top + '" x2="' + resX.toFixed(1) + '" y2="' + bottom + '" stroke="#b45309" stroke-width="1.5" stroke-dasharray="3 3"/>');
+          parts.push('<circle cx="' + resX.toFixed(1) + '" cy="' + toPxY(tAtRes).toFixed(1) + '" r="4.5" fill="#1772d0"/>');
+          parts.push('<circle cx="' + resX.toFixed(1) + '" cy="' + toPxY(nAtRes).toFixed(1) + '" r="4.5" fill="#8f1d6b"/>');
+
+          var labelAnchor = state.res > 2.5 ? "end" : "start";
+          var labelDx = state.res > 2.5 ? -8 : 8;
+          parts.push('<text x="' + (resX + labelDx).toFixed(1) + '" y="' + (top + 14) + '" text-anchor="' + labelAnchor + '" font-size="10.5" font-weight="700" fill="#b45309">Spike at |y-&mu;| = ' + state.res.toFixed(1) + '</text>');
+
+          // Legend
+          parts.push('<line x1="76" y1="18" x2="102" y2="18" stroke="#1772d0" stroke-width="2.6"/><text x="108" y="22" font-size="11" font-weight="700" fill="#1772d0">Student-t (&nu;=' + state.nu.toFixed(1) + ')</text>');
+          parts.push('<line x1="238" y1="18" x2="264" y2="18" stroke="#8f1d6b" stroke-width="2" stroke-dasharray="5 4"/><text x="270" y="22" font-size="11" font-weight="700" fill="#8f1d6b">Gaussian N(0, &sigma;&sup2;)</text>');
+
+          svg.innerHTML = parts.join("");
+
+          var nllT = -Math.log(Math.max(1e-300, tAtRes));
+          var nllN = -Math.log(Math.max(1e-300, nAtRes));
+          var z = state.res / state.sigma;
+          var gradT = ((state.nu + 1) * z) / (state.sigma * (state.nu + z * z));
+          var gradN = z / state.sigma;
+          var varRatio = state.nu / (state.nu - 2);
+
+          statsEl.innerHTML =
+            '<div class="widget-stat"><span>Student-t NLL vs. Gaussian NLL</span><b>' + nllT.toFixed(2) + ' vs. ' + nllN.toFixed(2) + '</b></div>' +
+            '<div class="widget-stat"><span>Gradient Pull |&part;L/&part;&mu;| (Student-t vs. Normal)</span><b>' + gradT.toFixed(2) + ' vs. ' + gradN.toFixed(2) + '</b></div>' +
+            '<div class="widget-stat"><span>Variance Multiplier &nu;/(&nu;-2)</span><b>' + varRatio.toFixed(2) + '&times; &sigma;&sup2;</b></div>';
+        }
+
+        btns.forEach(function (btn) {
+          btn.addEventListener("click", function () {
+            btns.forEach(function (b) { b.classList.remove("is-active"); });
+            btn.classList.add("is-active");
+            var p = stPresets[btn.getAttribute("data-stpreset")];
+            state.nu = p.nu;
+            state.sigma = p.sigma;
+            state.res = p.res;
+            render();
+          });
+        });
+
+        function onInput() {
+          btns.forEach(function (b) { b.classList.remove("is-active"); });
+          state.nu = parseFloat(sNu.value);
+          state.sigma = parseFloat(sSig.value);
+          state.res = parseFloat(sRes.value);
+          render();
+        }
+        sNu.addEventListener("input", onInput);
+        sSig.addEventListener("input", onInput);
+        sRes.addEventListener("input", onInput);
+
+        render();
+      })();
+    </script>
+  </body>
+</html>

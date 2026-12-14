@@ -1,0 +1,870 @@
+<!DOCTYPE HTML>
+<html lang="en">
+  <head>
+    <meta http-equiv="Content-Type" content="text/html; charset=UTF-8">
+    <title>Part 1: Why We Threw Away the Grid and Built a Sparse Tokenizer for Real-World Sensors - Abhilash Neog</title>
+    <meta name="author" content="Abhilash Neog">
+    <meta name="description" content="Why standard time-series patching breaks on irregular, multi-depth environmental sensor networks, and how LakeFM built a sparse coordinate tokenizer and fixed a silent fp16 NaN trap in PyTorch.">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <link rel="canonical" href="https://abhilash-neog.github.io/blog/lakefm-bts-1-sparse-tokens.html">
+    <link rel="shortcut icon" href="../images/favicon/favicon.ico" type="image/x-icon">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Source+Sans+3:ital,wght@0,400;0,600;0,700;1,400&family=Source+Serif+4:opsz,wght@8..60,500;8..60,600&display=swap" rel="stylesheet">
+    <link rel="stylesheet" type="text/css" href="../stylesheet.css">
+
+    <!-- KaTeX -->
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" crossorigin="anonymous">
+    <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js" crossorigin="anonymous"></script>
+    <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js" crossorigin="anonymous"
+      onload="renderMathInElement(document.body, {
+        delimiters: [
+          {left: '$$', right: '$$', display: true},
+          {left: '$', right: '$', display: false}
+        ],
+        throwOnError: false
+      });"></script>
+
+    <!-- Prism.js (light theme + Python) -->
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/prismjs@1.29.0/themes/prism.min.css" crossorigin="anonymous">
+
+    <!-- GoatCounter Analytics -->
+    <script data-goatcounter="https://humblefool008.goatcounter.com/count"
+        async src="//gc.zgo.at/count.js"></script>
+  </head>
+
+  <body>
+    <main class="post-page">
+      <a class="post-back" href="../index.html">&larr; Back to Home</a>
+
+      <article class="post-article">
+        <header class="post-header">
+          <h1>Part 1: Why We Threw Away the Grid and Built a Sparse Tokenizer for Real-World Sensors</h1>
+          <p class="post-meta">
+            <span><b>Series:</b> Research BTS (<a href="https://arxiv.org/pdf/2606.11268">LakeFM, KDD 2026</a>)</span>
+            <span class="meta-sep" aria-hidden="true">&middot;</span>
+            <span><b>Read time:</b> ~6 min</span>
+          </p>
+        </header>
+
+        <p>
+          When we train a Transformer on text or images, we are used to tidy inputs: a 1D sequence of token IDs, or a dense 2D grid of pixels. Most academic time-series benchmarks offer the same luxury - every sensor reporting on the exact same clock, with no gaps.
+        </p>
+        <p>
+          Real-world scientific data does not look like that. When we started building <strong><a href="https://arxiv.org/pdf/2606.11268">LakeFM</a></strong> - a foundation model for aquatic ecosystems pretrained across real-world data and ecological simulations - the data immediately fought back:
+        </p>
+        <ul>
+          <li>A temperature string logs hourly at 10 depths.</li>
+          <li>A dissolved oxygen probe logs every 6 hours at 3 depths.</li>
+          <li>Chlorophyll-a is sampled by someone in a boat once every two weeks, at the surface only.</li>
+        </ul>
+        <p>
+          If we force all of that into a dense tensor, <strong>60% to 70% of the matrix ends up as <code>NaN</code></strong>. In this first post of the <em>Research BTS</em> series, we look at why grid-based tokenization broke down for us - and the sparse coordinate tokenizer we built instead.
+        </p>
+
+        <section aria-labelledby="normal-tokenization-heading">
+          <h2 id="normal-tokenization-heading">1. How Time-Series Tokenization Normally Works (and Why It Breaks Here)</h2>
+          <p>
+            Modern Time-Series Foundation Models (like PatchTST or Chronos) rely on <strong>patching</strong>: slicing a regular 1D series into fixed-length chunks and projecting each chunk into one token. It reduces sequence length and gives attention local temporal context.
+          </p>
+          <p>
+            On an asynchronous, multi-depth sensor network, fixed patching hits two walls immediately:
+          </p>
+          <ul>
+            <li>
+              <strong>Paying compute for empty air:</strong> Packing irregular depths and sampling clocks into a dense <code>(Time &times; Variable &times; Depth)</code> cube burns GPU memory and FLOPs processing empty <code>NaN</code> slots.
+            </li>
+            <li>
+              <strong>Imputation lies to the model:</strong> Filling 70% missing values with linear interpolation creates artificial flatlines - and downstream attention layers cannot tell a real physical steady state apart from a fabricated straight line.
+            </li>
+          </ul>
+          <p>
+            Our rule became simple: <strong>stop pretending irregular observations live on a grid.</strong>
+          </p>
+        </section>
+
+        <section aria-labelledby="coordinates-heading">
+          <h2 id="coordinates-heading">2. Thinking in Coordinates, Not Grids</h2>
+          <p>
+            Instead of a 3D matrix full of holes (<code>Time &#215; Variable &#215; Depth</code>, which becomes 4D once we batch multiple lakes together), LakeFM flattens a lake&rsquo;s window into a chronological stream of observed events:
+          </p>
+
+          <figure class="post-figure">
+            <svg viewBox="0 0 720 180" role="img" aria-labelledby="fig1-title fig1-desc" xmlns="http://www.w3.org/2000/svg" style="font-family: 'Source Sans 3', 'Segoe UI', Helvetica, Arial, sans-serif;">
+              <title id="fig1-title">Sequential Sensor Events Unpacked into 4-Element Coordinate Tuples</title>
+              <desc id="fig1-desc">Top strip shows three sequential lake events along time: Jul 1 WaterTemp at 0.5m reading 18.4C, Jul 3 Oxygen at 0.5m reading 8.1 mg/L, and Jul 15 Chlorophyll at 0.0m reading 4.3 ug/L. Event 1 unpacks into four color-coded parts: Time (t_k), Variable (v_k), Depth (d_k), and Value (x_k).</desc>
+              <defs>
+                <marker id="arrowSeq" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse">
+                  <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#888888"/>
+                </marker>
+              </defs>
+
+              <rect x="0" y="0" width="720" height="180" fill="#ffffff"/>
+
+              <!-- Sequential Events Strip -->
+              <rect x="14" y="14" width="218" height="56" rx="6" fill="#f1f7fd" stroke="#1772d0" stroke-width="1.6"/>
+              <text x="123" y="36" text-anchor="middle" font-size="10.5" font-weight="700" fill="#1772d0">Event 1 &#183; Jul 1, 08:00</text>
+              <text x="123" y="55" text-anchor="middle" font-size="10.5" fill="#222222">WaterTemp at 0.5m: 18.4&#176;C</text>
+
+              <line x1="234" y1="42" x2="248" y2="42" stroke="#888888" stroke-width="1.4" marker-end="url(#arrowSeq)"/>
+
+              <rect x="252" y="14" width="218" height="56" rx="6" fill="#fafafa" stroke="#d5d5d5"/>
+              <text x="361" y="36" text-anchor="middle" font-size="10.5" font-weight="700" fill="#555555">Event 2 &#183; Jul 3, 14:00</text>
+              <text x="361" y="55" text-anchor="middle" font-size="10.5" fill="#222222">Oxygen at 0.5m: 8.1 mg/L</text>
+
+              <line x1="472" y1="42" x2="486" y2="42" stroke="#888888" stroke-width="1.4" marker-end="url(#arrowSeq)"/>
+
+              <rect x="490" y="14" width="216" height="56" rx="6" fill="#fafafa" stroke="#d5d5d5"/>
+              <text x="598" y="36" text-anchor="middle" font-size="10.5" font-weight="700" fill="#555555">Event 3 &#183; Jul 15, 10:00</text>
+              <text x="598" y="55" text-anchor="middle" font-size="10.5" fill="#222222">Chlorophyll at 0.0m: 4.3 ug/L</text>
+
+              <!-- Unpack curves from Event 1 into 4 Tuple Chips -->
+              <path d="M 123 70 C 123 86, 100 88, 100 104" fill="none" stroke="#b45309" stroke-width="1.3" opacity="0.65"/>
+              <path d="M 123 70 C 123 86, 272 88, 272 104" fill="none" stroke="#8f1d6b" stroke-width="1.3" opacity="0.55"/>
+              <path d="M 123 70 C 123 86, 444 88, 444 104" fill="none" stroke="#2d7a4d" stroke-width="1.3" opacity="0.55"/>
+              <path d="M 123 70 C 123 86, 618 88, 618 104" fill="none" stroke="#1772d0" stroke-width="1.3" opacity="0.55"/>
+
+              <!-- 4 Anatomy Cards -->
+              <rect x="24" y="106" width="152" height="58" rx="6" fill="#fff8eb" stroke="#b45309"/>
+              <text x="100" y="127" text-anchor="middle" font-size="10.5" font-weight="700" fill="#b45309">Time</text>
+              <text x="100" y="147" text-anchor="middle" font-size="11" font-weight="600" fill="#222222">Jul 1, 08:00</text>
+
+              <rect x="196" y="106" width="152" height="58" rx="6" fill="#faf1f6" stroke="#8f1d6b"/>
+              <text x="272" y="127" text-anchor="middle" font-size="10.5" font-weight="700" fill="#8f1d6b">Variable</text>
+              <text x="272" y="147" text-anchor="middle" font-size="11" font-weight="600" fill="#222222">WaterTemp</text>
+
+              <rect x="368" y="106" width="152" height="58" rx="6" fill="#f1f9f4" stroke="#2d7a4d"/>
+              <text x="444" y="127" text-anchor="middle" font-size="10.5" font-weight="700" fill="#2d7a4d">Depth</text>
+              <text x="444" y="147" text-anchor="middle" font-size="11" font-weight="600" fill="#222222">0.5 m</text>
+
+              <rect x="540" y="106" width="156" height="58" rx="6" fill="#f1f7fd" stroke="#1772d0"/>
+              <text x="618" y="127" text-anchor="middle" font-size="10.5" font-weight="700" fill="#1772d0">Value</text>
+              <text x="618" y="147" text-anchor="middle" font-size="11" font-weight="600" fill="#222222">18.4 &#176;C</text>
+            </svg>
+            <figcaption>
+              <strong>Figure 1: From Asynchronous Sensor Events to a 4-Element Tuple.</strong>
+              Each recorded measurement stands on its own as a self-contained four-part event, leaving silent timestamps unrepresented.
+            </figcaption>
+          </figure>
+
+          <p>
+            Every valid observation becomes a simple 4-part token: <code>(time, variable, depth, value)</code>. If a sensor stayed silent at 3:00 PM, it leaves zero footprint in the sequence.
+          </p>
+
+          <figure class="post-figure">
+            <svg viewBox="0 0 720 330" role="img" aria-labelledby="fig2-title fig2-desc" xmlns="http://www.w3.org/2000/svg" style="font-family: 'Source Sans 3', 'Segoe UI', Helvetica, Arial, sans-serif;">
+              <title id="fig2-title">From an Asynchronous Lake Water Column to a Sparse Coordinate Stream</title>
+              <desc id="fig2-desc">Left illustrates a real lake cross-section with surface solar radiation and air temperature, hourly thermistors at 0.5m and 5m, 6-hour dissolved oxygen probes, and biweekly chlorophyll boat sampling. Middle shows why forcing a dense 3D matrix wastes 65% on NaN holes. Right shows LakeFM bypassing the grid into a compact 1D stream of readable events.</desc>
+              <defs>
+                <linearGradient id="lakeWater" x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="0%" stop-color="#e3f0fd"/>
+                  <stop offset="55%" stop-color="#cfe3f8"/>
+                  <stop offset="100%" stop-color="#b9d2ee"/>
+                </linearGradient>
+                <marker id="arrowBlue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#1772d0"/>
+                </marker>
+                <marker id="arrowPlum" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#8f1d6b"/>
+                </marker>
+              </defs>
+
+              <rect x="0" y="0" width="720" height="330" fill="#ffffff"/>
+
+              <!-- LEFT PANEL: Real Lake Cross-Section -->
+              <rect x="12" y="12" width="244" height="306" rx="8" fill="#fafafa" stroke="#e2e2e2"/>
+              <text x="134" y="34" text-anchor="middle" font-size="13" font-weight="700" fill="#222222">1. Real Lake Sensors</text>
+              <text x="134" y="50" text-anchor="middle" font-size="10.5" fill="#555555">Asynchronous clocks &amp; depths</text>
+
+              <!-- Sky zone -->
+              <rect x="24" y="62" width="220" height="46" rx="4" fill="#f7fafe"/>
+              <!-- Sun icon -->
+              <circle cx="54" cy="82" r="9" fill="#f5b841" stroke="#d99416" stroke-width="1"/>
+              <line x1="54" y1="68" x2="54" y2="71" stroke="#d99416" stroke-width="1.3"/>
+              <line x1="54" y1="93" x2="54" y2="96" stroke="#d99416" stroke-width="1.3"/>
+              <line x1="40" y1="82" x2="43" y2="82" stroke="#d99416" stroke-width="1.3"/>
+              <line x1="65" y1="82" x2="68" y2="82" stroke="#d99416" stroke-width="1.3"/>
+              <text x="132" y="79" text-anchor="middle" font-size="10.5" font-weight="700" fill="#8f1d6b">AirTemp &amp; Solar</text>
+              <text x="132" y="93" text-anchor="middle" font-size="9.5" fill="#8f1d6b">1D surface drivers (d = 0)</text>
+
+              <!-- Tiny sampling boat for biweekly Chla -->
+              <polygon points="196,98 228,98 222,107 202,107" fill="#8f1d6b"/>
+              <text x="212" y="79" text-anchor="middle" font-size="9.5" font-weight="700" fill="#8f1d6b">Chla</text>
+              <text x="212" y="91" text-anchor="middle" font-size="9" fill="#666666">14-day</text>
+
+              <!-- Water column -->
+              <rect x="24" y="108" width="220" height="174" fill="url(#lakeWater)" stroke="#aac7e8"/>
+              <!-- Surface ripple -->
+              <path d="M 24 108 Q 52 104 80 108 T 136 108 T 192 108 T 244 108" fill="none" stroke="#1772d0" stroke-width="1.5"/>
+
+              <!-- Depth axis hints -->
+              <text x="31" y="124" font-size="9.5" fill="#3a6496">0.5m</text>
+              <text x="31" y="218" font-size="9.5" fill="#3a6496">5.0m</text>
+              <!-- Thermocline dashed curve -->
+              <line x1="24" y1="186" x2="244" y2="186" stroke="#1772d0" stroke-width="1" stroke-dasharray="4 3" opacity="0.55"/>
+              <text x="236" y="181" text-anchor="end" font-size="9" font-style="italic" fill="#2c598c">Thermocline</text>
+
+              <!-- Left mooring string (Thermistors, hourly) -->
+              <line x1="88" y1="108" x2="88" y2="270" stroke="#222222" stroke-width="1.5"/>
+              <rect x="82" y="266" width="12" height="8" rx="1" fill="#555555"/>
+              <circle cx="88" cy="126" r="6" fill="#1772d0" stroke="#ffffff" stroke-width="1.5"/>
+              <text x="98" y="130" font-size="9.5" font-weight="700" fill="#1772d0">Temp (1h)</text>
+              <circle cx="88" cy="214" r="6" fill="#1772d0" stroke="#ffffff" stroke-width="1.5"/>
+              <text x="98" y="218" font-size="9.5" font-weight="700" fill="#1772d0">Temp (1h)</text>
+
+              <!-- Right buoy (DO, 6h) -->
+              <rect x="166" y="102" width="18" height="10" rx="2" fill="#f09228"/>
+              <line x1="175" y1="112" x2="175" y2="152" stroke="#555555" stroke-width="1.3"/>
+              <circle cx="175" cy="148" r="6" fill="#2d7a4d" stroke="#ffffff" stroke-width="1.5"/>
+              <text x="175" y="167" text-anchor="middle" font-size="9.5" font-weight="700" fill="#2d7a4d">DO (6h)</text>
+
+              <!-- Chla drop circle -->
+              <circle cx="212" cy="122" r="5" fill="#8f1d6b" stroke="#ffffff" stroke-width="1.3"/>
+
+              <text x="134" y="302" text-anchor="middle" font-size="10" fill="#555555">Dense cube wastes ~65% memory</text>
+
+              <!-- MIDDLE TOP: Naive Grid Waste -->
+              <rect x="272" y="26" width="166" height="162" rx="8" fill="#faf1f6" stroke="#8f1d6b" stroke-dasharray="4 3"/>
+              <text x="355" y="48" text-anchor="middle" font-size="11.5" font-weight="700" fill="#8f1d6b">Naive Dense Grid</text>
+              <text x="355" y="64" text-anchor="middle" font-size="9.5" fill="#666666">(Time &#215; Var &#215; Depth)</text>
+
+              <!-- 5x4 sparse matrix dots vs empty cells -->
+              <rect x="292" y="76" width="22" height="17" rx="2" fill="#1772d0"/>
+              <rect x="318" y="76" width="22" height="17" rx="2" fill="#ffffff" stroke="#dcb6cc"/>
+              <rect x="344" y="76" width="22" height="17" rx="2" fill="#1772d0"/>
+              <rect x="370" y="76" width="22" height="17" rx="2" fill="#ffffff" stroke="#dcb6cc"/>
+              <rect x="396" y="76" width="22" height="17" rx="2" fill="#1772d0"/>
+
+              <rect x="292" y="97" width="22" height="17" rx="2" fill="#ffffff" stroke="#dcb6cc"/>
+              <rect x="318" y="97" width="22" height="17" rx="2" fill="#ffffff" stroke="#dcb6cc"/>
+              <rect x="344" y="97" width="22" height="17" rx="2" fill="#1772d0"/>
+              <rect x="370" y="97" width="22" height="17" rx="2" fill="#ffffff" stroke="#dcb6cc"/>
+              <rect x="396" y="97" width="22" height="17" rx="2" fill="#ffffff" stroke="#dcb6cc"/>
+
+              <rect x="292" y="118" width="22" height="17" rx="2" fill="#2d7a4d"/>
+              <rect x="318" y="118" width="22" height="17" rx="2" fill="#ffffff" stroke="#dcb6cc"/>
+              <rect x="344" y="118" width="22" height="17" rx="2" fill="#ffffff" stroke="#dcb6cc"/>
+              <rect x="370" y="118" width="22" height="17" rx="2" fill="#2d7a4d"/>
+              <rect x="396" y="118" width="22" height="17" rx="2" fill="#ffffff" stroke="#dcb6cc"/>
+
+              <rect x="292" y="139" width="22" height="17" rx="2" fill="#ffffff" stroke="#dcb6cc"/>
+              <rect x="318" y="139" width="22" height="17" rx="2" fill="#ffffff" stroke="#dcb6cc"/>
+              <rect x="344" y="139" width="22" height="17" rx="2" fill="#ffffff" stroke="#dcb6cc"/>
+              <rect x="370" y="139" width="22" height="17" rx="2" fill="#ffffff" stroke="#dcb6cc"/>
+              <rect x="396" y="139" width="22" height="17" rx="2" fill="#8f1d6b"/>
+
+              <text x="355" y="176" text-anchor="middle" font-size="10" font-weight="600" fill="#8f1d6b">Empty holes + fake flatlines</text>
+
+              <!-- MIDDLE BOTTOM: LakeFM Bypass Bridge -->
+              <path d="M 256 246 C 308 246, 392 246, 444 246" fill="none" stroke="#1772d0" stroke-width="2.5" marker-end="url(#arrowBlue)"/>
+              <rect x="290" y="218" width="130" height="22" rx="11" fill="#1772d0"/>
+              <text x="355" y="233" text-anchor="middle" font-size="10.5" font-weight="700" fill="#ffffff">LakeFM: Emit Hits Only</text>
+              <text x="355" y="266" text-anchor="middle" font-size="10" fill="#555555">Skip grid &amp; drop all NaNs</text>
+
+              <!-- RIGHT PANEL: Compact Coordinate Stream -->
+              <rect x="454" y="12" width="254" height="306" rx="8" fill="#fafafa" stroke="#e2e2e2"/>
+              <text x="581" y="34" text-anchor="middle" font-size="13" font-weight="700" fill="#222222">2. Sparse 1D Stream</text>
+              <text x="581" y="50" text-anchor="middle" font-size="10.5" fill="#555555">Readable stream of real readings only</text>
+
+              <!-- Context-only driver banner -->
+              <rect x="468" y="62" width="226" height="44" rx="6" fill="#faf1f6" stroke="#8f1d6b" stroke-width="1.2"/>
+              <text x="581" y="79" text-anchor="middle" font-size="10" font-weight="700" fill="#8f1d6b">Surface Weather (Context Only)</text>
+              <text x="581" y="96" text-anchor="middle" font-size="10" fill="#555555">Jul 1 &#183; AirTemp 24&#176;C &#183; Solar 0m</text>
+
+              <!-- Vertical bead timeline line -->
+              <line x1="484" y1="126" x2="484" y2="274" stroke="#cbdcf0" stroke-width="2"/>
+
+              <!-- Observed token beads -->
+              <circle cx="484" cy="133" r="5.5" fill="#1772d0"/>
+              <rect x="498" y="118" width="196" height="30" rx="5" fill="#ffffff" stroke="#1772d0" stroke-width="1.1"/>
+              <text x="506" y="137" font-size="10" font-weight="600" fill="#222222">Jul 1 &#183; Temp &#183; 0.5m &#8594; 18.4&#176;C</text>
+
+              <circle cx="484" cy="175" r="5.5" fill="#1772d0"/>
+              <rect x="498" y="160" width="196" height="30" rx="5" fill="#ffffff" stroke="#1772d0" stroke-width="1.1"/>
+              <text x="506" y="179" font-size="10" font-weight="600" fill="#222222">Jul 3 &#183; Temp &#183; 5.0m &#8594; 11.2&#176;C</text>
+
+              <circle cx="484" cy="217" r="5.5" fill="#2d7a4d"/>
+              <rect x="498" y="202" width="196" height="30" rx="5" fill="#ffffff" stroke="#2d7a4d" stroke-width="1.1"/>
+              <text x="506" y="221" font-size="10" font-weight="600" fill="#222222">Jul 4 &#183; DO &#183; 0.5m &#8594; 8.1 mg/L</text>
+
+              <circle cx="484" cy="259" r="5.5" fill="#8f1d6b"/>
+              <rect x="498" y="244" width="196" height="30" rx="5" fill="#ffffff" stroke="#8f1d6b" stroke-width="1.1"/>
+              <text x="506" y="263" font-size="10" font-weight="600" fill="#222222">Jul 15 &#183; Chla &#183; 0.0m &#8594; 4.3 ug/L</text>
+
+              <text x="581" y="302" text-anchor="middle" font-size="10" font-weight="600" fill="#1772d0">Target stream: lake state only</text>
+            </svg>
+            <figcaption>
+              <strong>Figure 2: Real Lake Sparsity vs. Sparse Coordinate Streaming.</strong>
+              Real sensors sample at mismatched depths and frequencies, leaving ~65% of a dense 3D cube empty. LakeFM skips the grid completely and serializes only observed readings, prepending surface weather drivers strictly to the context sequence.
+            </figcaption>
+          </figure>
+
+          <h3 id="grouping-heading">2.1 Ordering the Stream: Time-First vs. Depth-First vs. Variate-Depth Grouping</h3>
+          <p>
+            Once we flatten a 3D cube of <code>(Variable, Depth, Time)</code> into a 1D sequence, we have to choose a sort order. That choice changes what sits next to what in memory:
+          </p>
+          <ul>
+            <li>
+              <strong>Time-first grouping (<code>Time &#8594; Depth &#8594; Variable</code>):</strong> Walks day by day across every sensor. Adjacent tokens bounce wildly across units (&deg;C next to mg/L) and depths, shattering any contiguous temporal trajectory.
+            </li>
+            <li>
+              <strong>Depth-first grouping (<code>Depth &#8594; Variable &#8594; Time</code>):</strong> Groups all surface measurements before moving deeper, which aligns horizontal water layers cleanly but still mixes completely different biogeochemical variables inside each stratum.
+            </li>
+            <li>
+              <strong>Variate-depth grouping (<code>Variable &#8594; Depth &#8594; Time</code>, LakeFM&rsquo;s choice):</strong> Groups by variable first, then depth, then time. Each sensor at a given depth forms an unbroken chronological run before moving to the next depth - preserving smooth local temporal trajectories while leaving cross-variable and cross-depth coupling to attention.
+            </li>
+          </ul>
+
+          <figure class="post-figure">
+            <svg viewBox="0 0 720 226" role="img" aria-labelledby="fig3-title fig3-desc" xmlns="http://www.w3.org/2000/svg" style="font-family: 'Source Sans 3', 'Segoe UI', Helvetica, Arial, sans-serif;">
+              <title id="fig3-title">Comparing 1D Stream Orderings on the Same 6 Lake Observations</title>
+              <desc id="fig3-desc">Compares three ways to flatten six observations across WaterTemp 0.5m, WaterTemp 5.0m, Oxygen 0.5m, and Chlorophyll 0.0m. Time-First and Depth-First interleave different variables and colors. LakeFM's Variate-Depth order groups tokens into clean contiguous variable-depth trajectories.</desc>
+
+              <rect x="0" y="0" width="720" height="226" fill="#ffffff"/>
+
+              <!-- Row 1: Time-First -->
+              <rect x="10" y="12" width="700" height="58" rx="6" fill="#fafafa" stroke="#e4e4e4"/>
+              <text x="22" y="36" font-size="11" font-weight="700" fill="#444444">Time-First</text>
+              <text x="22" y="52" font-size="9.5" fill="#666666">Alternates units &amp; depths</text>
+
+              <rect x="192" y="21" width="78" height="40" rx="4" fill="#e8f1fb" stroke="#1772d0"/>
+              <text x="231" y="37" text-anchor="middle" font-size="9.5" font-weight="700" fill="#1772d0">Temp 0.5m</text>
+              <text x="231" y="52" text-anchor="middle" font-size="9" fill="#444444">Day 1</text>
+
+              <rect x="276" y="21" width="78" height="40" rx="4" fill="#edf7f0" stroke="#2d7a4d"/>
+              <text x="315" y="37" text-anchor="middle" font-size="9.5" font-weight="700" fill="#2d7a4d">DO 0.5m</text>
+              <text x="315" y="52" text-anchor="middle" font-size="9" fill="#444444">Day 1</text>
+
+              <rect x="360" y="21" width="78" height="40" rx="4" fill="#e8f1fb" stroke="#1772d0"/>
+              <text x="399" y="37" text-anchor="middle" font-size="9.5" font-weight="700" fill="#1772d0">Temp 0.5m</text>
+              <text x="399" y="52" text-anchor="middle" font-size="9" fill="#444444">Day 2</text>
+
+              <rect x="444" y="21" width="78" height="40" rx="4" fill="#ecfeff" stroke="#0e7490"/>
+              <text x="483" y="37" text-anchor="middle" font-size="9.5" font-weight="700" fill="#0e7490">Temp 5.0m</text>
+              <text x="483" y="52" text-anchor="middle" font-size="9" fill="#444444">Day 2</text>
+
+              <rect x="528" y="21" width="78" height="40" rx="4" fill="#edf7f0" stroke="#2d7a4d"/>
+              <text x="567" y="37" text-anchor="middle" font-size="9.5" font-weight="700" fill="#2d7a4d">DO 0.5m</text>
+              <text x="567" y="52" text-anchor="middle" font-size="9" fill="#444444">Day 3</text>
+
+              <rect x="612" y="21" width="78" height="40" rx="4" fill="#faf1f6" stroke="#8f1d6b"/>
+              <text x="651" y="37" text-anchor="middle" font-size="9.5" font-weight="700" fill="#8f1d6b">Chla 0.0m</text>
+              <text x="651" y="52" text-anchor="middle" font-size="9" fill="#444444">Day 4</text>
+
+              <!-- Row 2: Depth-First -->
+              <rect x="10" y="78" width="700" height="58" rx="6" fill="#fafafa" stroke="#e4e4e4"/>
+              <text x="22" y="102" font-size="11" font-weight="700" fill="#444444">Depth-First</text>
+              <text x="22" y="118" font-size="9.5" fill="#666666">Layers align; variables mix</text>
+
+              <rect x="192" y="87" width="78" height="40" rx="4" fill="#faf1f6" stroke="#8f1d6b"/>
+              <text x="231" y="103" text-anchor="middle" font-size="9.5" font-weight="700" fill="#8f1d6b">Chla 0.0m</text>
+              <text x="231" y="118" text-anchor="middle" font-size="9" fill="#444444">Day 4</text>
+
+              <rect x="276" y="87" width="78" height="40" rx="4" fill="#e8f1fb" stroke="#1772d0"/>
+              <text x="315" y="103" text-anchor="middle" font-size="9.5" font-weight="700" fill="#1772d0">Temp 0.5m</text>
+              <text x="315" y="118" text-anchor="middle" font-size="9" fill="#444444">Day 1</text>
+
+              <rect x="360" y="87" width="78" height="40" rx="4" fill="#edf7f0" stroke="#2d7a4d"/>
+              <text x="399" y="103" text-anchor="middle" font-size="9.5" font-weight="700" fill="#2d7a4d">DO 0.5m</text>
+              <text x="399" y="118" text-anchor="middle" font-size="9" fill="#444444">Day 1</text>
+
+              <rect x="444" y="87" width="78" height="40" rx="4" fill="#e8f1fb" stroke="#1772d0"/>
+              <text x="483" y="103" text-anchor="middle" font-size="9.5" font-weight="700" fill="#1772d0">Temp 0.5m</text>
+              <text x="483" y="118" text-anchor="middle" font-size="9" fill="#444444">Day 2</text>
+
+              <rect x="528" y="87" width="78" height="40" rx="4" fill="#edf7f0" stroke="#2d7a4d"/>
+              <text x="567" y="103" text-anchor="middle" font-size="9.5" font-weight="700" fill="#2d7a4d">DO 0.5m</text>
+              <text x="567" y="118" text-anchor="middle" font-size="9" fill="#444444">Day 3</text>
+
+              <rect x="612" y="87" width="78" height="40" rx="4" fill="#ecfeff" stroke="#0e7490"/>
+              <text x="651" y="103" text-anchor="middle" font-size="9.5" font-weight="700" fill="#0e7490">Temp 5.0m</text>
+              <text x="651" y="118" text-anchor="middle" font-size="9" fill="#444444">Day 2</text>
+
+              <!-- Row 3: Variate-Depth (LakeFM) -->
+              <rect x="10" y="144" width="700" height="72" rx="6" fill="#f1f7fd" stroke="#1772d0" stroke-width="1.4"/>
+              <text x="22" y="168" font-size="11" font-weight="700" fill="#1772d0">Variate-Depth (LakeFM)</text>
+              <text x="22" y="184" font-size="9.5" fill="#2c598c">Contiguous sensor trajectories</text>
+
+              <rect x="192" y="153" width="78" height="40" rx="4" fill="#ffffff" stroke="#1772d0" stroke-width="1.3"/>
+              <text x="231" y="169" text-anchor="middle" font-size="9.5" font-weight="700" fill="#1772d0">Temp 0.5m</text>
+              <text x="231" y="184" text-anchor="middle" font-size="9" fill="#222222">Day 1</text>
+
+              <rect x="276" y="153" width="78" height="40" rx="4" fill="#ffffff" stroke="#1772d0" stroke-width="1.3"/>
+              <text x="315" y="169" text-anchor="middle" font-size="9.5" font-weight="700" fill="#1772d0">Temp 0.5m</text>
+              <text x="315" y="184" text-anchor="middle" font-size="9" fill="#222222">Day 2</text>
+
+              <rect x="360" y="153" width="78" height="40" rx="4" fill="#ecfeff" stroke="#0e7490" stroke-width="1.3"/>
+              <text x="399" y="169" text-anchor="middle" font-size="9.5" font-weight="700" fill="#0e7490">Temp 5.0m</text>
+              <text x="399" y="184" text-anchor="middle" font-size="9" fill="#222222">Day 2</text>
+
+              <rect x="444" y="153" width="78" height="40" rx="4" fill="#edf7f0" stroke="#2d7a4d" stroke-width="1.3"/>
+              <text x="483" y="169" text-anchor="middle" font-size="9.5" font-weight="700" fill="#2d7a4d">DO 0.5m</text>
+              <text x="483" y="184" text-anchor="middle" font-size="9" fill="#222222">Day 1</text>
+
+              <rect x="528" y="153" width="78" height="40" rx="4" fill="#edf7f0" stroke="#2d7a4d" stroke-width="1.3"/>
+              <text x="567" y="169" text-anchor="middle" font-size="9.5" font-weight="700" fill="#2d7a4d">DO 0.5m</text>
+              <text x="567" y="184" text-anchor="middle" font-size="9" fill="#222222">Day 3</text>
+
+              <rect x="612" y="153" width="78" height="40" rx="4" fill="#faf1f6" stroke="#8f1d6b" stroke-width="1.3"/>
+              <text x="651" y="169" text-anchor="middle" font-size="9.5" font-weight="700" fill="#8f1d6b">Chla 0.0m</text>
+              <text x="651" y="184" text-anchor="middle" font-size="9" fill="#222222">Day 4</text>
+
+              <!-- Coherent channel span labels -->
+              <line x1="194" y1="201" x2="436" y2="201" stroke="#1772d0" stroke-width="1.4"/>
+              <text x="315" y="212" text-anchor="middle" font-size="9" font-weight="600" fill="#1772d0">WaterTemp profile (0.5m &#8594; 5.0m)</text>
+              <line x1="446" y1="201" x2="604" y2="201" stroke="#2d7a4d" stroke-width="1.4"/>
+              <text x="525" y="212" text-anchor="middle" font-size="9" font-weight="600" fill="#2d7a4d">DO run</text>
+            </svg>
+            <figcaption>
+              <strong>Figure 3: Comparing 1D Sequence Linearizations.</strong>
+              Sorting by <code>(Variable, Depth, Time)</code> keeps every sensor-depth pair together as a coherent chronological trajectory before moving across depths or variables.
+            </figcaption>
+          </figure>
+
+          <p>
+            Two additional conventions keep this stream leak-free and temporally grounded:
+          </p>
+          <ul>
+            <li>
+              <strong>Weather drivers without leakage:</strong> Air temperature, solar radiation, and inflow lack a water depth, so we attach them at <code>depth = 0.0</code> strictly to the context stream - never the forecast targets.
+            </li>
+            <li>
+              <strong>Dual clocks (Seasonality vs. RoPE elapsed time):</strong> Every token tracks two separate clocks for two distinct jobs: a normalized day-of-year scalar baked into the token embedding so the model knows calendar season (July vs. January), and an integer elapsed-day index (<code>time_id</code>) passed specifically to <strong>Rotary Position Embeddings (RoPE)</strong> inside attention so query-key pairs rotate proportionally to real physical elapsed days across missing gaps <em>(more on how RoPE uses this in the next post)</em>.
+            </li>
+          </ul>
+        </section>
+
+        <section aria-labelledby="modality-vector-heading">
+          <h2 id="modality-vector-heading">3. Turning a 4-Tuple into a Vector (Without Entangling Modalities)</h2>
+          <p>
+            Once an observation becomes <code>(time, var, depth, value)</code>, each field needs its own embedding before entering the Transformer. We embed all four components into separate subspaces, concatenate them along the feature axis, and blend them with one linear layer:
+          </p>
+          <p>$$\text{token} = W_{\text{mix}} \Big[\, e_{\text{value}}(x) \;\|\; e_{\text{var}}(v) \;\|\; e_{\text{depth}}(d) \;\|\; e_{\text{time}}(t) \,\Big]$$</p>
+
+<pre><code class="language-python">tokens = torch.cat((e_val, e_var, e_dep, e_tim), dim=-1)
+hidden = self.concat_proj(tokens)</code></pre>
+
+          <div class="alt-note">
+            <strong>Why concatenate instead of summing?</strong> In language models, we typically <em>add</em> token and positional vectors directly. In a compact scientific model, adding four heterogeneous quantities forces scalar magnitude, sensor identity, continuous depth, and calendar season to fight over the same coordinates; concatenation, as we found empirically, keeps each signal clean until the mixing layer blends them.
+          </div>
+
+          <div class="mod-block mod-val">
+            <span class="mod-tag">Scalar Value</span>
+            <h3 id="swiglu-heading">3.1 Scalar Sensor Value: Non-Linear Thresholds with SwiGLU</h3>
+            <p>
+              Real lake chemistry and physics are packed with tipping points. A dissolved oxygen drop from <code>8 &rarr; 6.5 mg/L</code> barely disturbs aquatic life, whereas a drop from <code>2 &rarr; 0.5 mg/L</code> crosses hypoxia and triggers fish kills and sediment nutrient release.
+            </p>
+            <p>
+              To capture sharp thresholds right at the input token, we embed raw values $x$ using a gated <strong>SwiGLU</strong> projection:
+            </p>
+            <p>$$\text{SwiGLU}(x) = \text{Swish}(W_a x) \odot (W_b x), \qquad \text{Swish}(z) = z \cdot \sigma(z)$$</p>
+            <p>
+              Here $W_a$ learns a smooth soft valve (gate) controlling how strongly the linear feature $W_b$ fires across different value regimes:
+            </p>
+
+<pre><code class="language-python">v_in = data.unsqueeze(-1)
+a, b = self.value_proj_a(v_in), self.value_proj_b(v_in)
+e_val = (a * torch.sigmoid(a)) * b</code></pre>
+
+          <figure class="post-figure">
+            <svg viewBox="0 0 720 265" role="img" aria-labelledby="fig4-title fig4-desc" xmlns="http://www.w3.org/2000/svg" style="font-family: 'Source Sans 3', 'Segoe UI', Helvetica, Arial, sans-serif;">
+              <title id="fig4-title">SwiGLU Non-Linear Tipping Point Response vs. Plain Linear Projection</title>
+              <desc id="fig4-desc">Left plot graphs Dissolved Oxygen from 0 to 10 mg/L showing a shaded hypoxic danger zone below 2.5 mg/L. A dashed gray linear layer responds uniformly everywhere, whereas LakeFM's solid blue SwiGLU curve stays flat in healthy water and fires sharply at the hypoxic tipping point. Right diagram illustrates scalar x_k splitting into the Swish gate W_a and value branch W_b multiplied together.</desc>
+              <defs>
+                <marker id="arrowSwiglu" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+                  <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#1772d0"/>
+                </marker>
+                <marker id="arrowGate" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+                  <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#8f1d6b"/>
+                </marker>
+              </defs>
+
+              <rect x="0" y="0" width="720" height="265" fill="#ffffff"/>
+
+              <!-- LEFT: Response Plot -->
+              <text x="248" y="24" text-anchor="middle" font-size="12.5" font-weight="700" fill="#222222">Neuron Sensitivity Across Dissolved Oxygen</text>
+
+              <!-- Hypoxic Danger Band (0 to 2.5 mg/L -> x=68 to x=158) -->
+              <rect x="68" y="42" width="90" height="174" fill="#faf1f6"/>
+              <line x1="158" y1="42" x2="158" y2="216" stroke="#8f1d6b" stroke-width="1" stroke-dasharray="3 3" opacity="0.7"/>
+              <text x="113" y="57" text-anchor="middle" font-size="10" font-weight="700" fill="#8f1d6b">Hypoxic Zone</text>
+              <text x="113" y="70" text-anchor="middle" font-size="9" fill="#8f1d6b">(&lt; 2.5 mg/L)</text>
+
+              <!-- Healthy label -->
+              <text x="315" y="57" text-anchor="middle" font-size="10" fill="#555555">Healthy Well-Oxygenated Water</text>
+
+              <!-- Plot Axes -->
+              <line x1="68" y1="208" x2="430" y2="208" stroke="#bbbbbb" stroke-width="1"/>
+              <line x1="68" y1="42" x2="68" y2="216" stroke="#444444" stroke-width="1.3"/>
+              <line x1="68" y1="216" x2="430" y2="216" stroke="#444444" stroke-width="1.3"/>
+
+              <!-- Axis Labels -->
+              <text x="68" y="232" text-anchor="middle" font-size="10" fill="#555555">0</text>
+              <text x="140" y="232" text-anchor="middle" font-size="10" fill="#555555">2</text>
+              <text x="212" y="232" text-anchor="middle" font-size="10" fill="#555555">4</text>
+              <text x="284" y="232" text-anchor="middle" font-size="10" fill="#555555">6</text>
+              <text x="356" y="232" text-anchor="middle" font-size="10" fill="#555555">8</text>
+              <text x="428" y="232" text-anchor="middle" font-size="10" fill="#555555">10</text>
+              <text x="249" y="250" text-anchor="middle" font-size="10.5" font-weight="600" fill="#222222">Dissolved Oxygen (mg/L)</text>
+              <text x="22" y="130" text-anchor="middle" font-size="10.5" font-weight="600" fill="#222222" transform="rotate(-90 22 130)">Feature Activation</text>
+
+              <!-- Plain Linear curve (dashed gray) -->
+              <path d="M 68.0,95.7 L 410.0,208.0" fill="none" stroke="#888888" stroke-width="1.8" stroke-dasharray="5 4"/>
+              <text x="295" y="156" font-size="10" font-weight="600" fill="#666666">Plain Linear (constant slope)</text>
+
+              <!-- SwiGLU curve (solid blue) -->
+              <path d="M 68.0,70.7 L 80.0,94.3 L 92.0,117.4 L 104.0,139.9 L 116.0,161.6 L 128.0,181.5 L 140.0,197.9 L 152.0,208.8 L 164.0,213.9 L 176.0,214.7 L 188.0,213.4 L 200.0,211.8 L 212.0,210.4 L 224.0,209.5 L 236.0,208.9 L 248.0,208.5 L 260.0,208.3 L 272.0,208.2 L 284.0,208.1 L 296.0,208.0 L 428.0,208.0" fill="none" stroke="#1772d0" stroke-width="2.6" stroke-linecap="round"/>
+              <!-- Elbow callout dot at DO=2.0 and high alert dot at DO=0.5 -->
+              <circle cx="140.0" cy="197.9" r="3.8" fill="#1772d0"/>
+              <circle cx="86.0" cy="105.9" r="4" fill="#1772d0"/>
+              <text x="164" y="110" font-size="10.5" font-weight="700" fill="#1772d0">SwiGLU Curve</text>
+              <text x="164" y="124" font-size="9.5" fill="#1772d0">Fires sharply at tipping point</text>
+              <text x="242" y="199" text-anchor="middle" font-size="9.5" fill="#1772d0">Gate stays closed (~0)</text>
+
+              <!-- Divider -->
+              <line x1="452" y1="20" x2="452" y2="246" stroke="#ececec" stroke-width="1.2"/>
+
+              <!-- RIGHT: Compact Gate Mechanism Diagram -->
+              <text x="584" y="24" text-anchor="middle" font-size="12.5" font-weight="700" fill="#222222">Inside the Gate</text>
+
+              <!-- Scalar input pill -->
+              <circle cx="484" cy="136" r="17" fill="#fafafa" stroke="#444444" stroke-width="1.4"/>
+              <text x="484" y="140" text-anchor="middle" font-size="11.5" font-weight="700" fill="#222222">x</text>
+
+              <!-- Split arrows to Gate and Value branches -->
+              <path d="M 498 124 C 512 96, 518 82, 532 82" fill="none" stroke="#8f1d6b" stroke-width="1.6" marker-end="url(#arrowGate)"/>
+              <path d="M 498 148 C 512 176, 518 190, 532 190" fill="none" stroke="#555555" stroke-width="1.6"/>
+
+              <!-- Top branch: Gate Swish(W_a x) -->
+              <rect x="538" y="56" width="102" height="52" rx="6" fill="#faf1f6" stroke="#8f1d6b" stroke-width="1.3"/>
+              <text x="589" y="77" text-anchor="middle" font-size="11" font-weight="700" fill="#8f1d6b">Swish(W_a x)</text>
+              <text x="589" y="95" text-anchor="middle" font-size="9.5" fill="#666666">Smooth valve [0..1+]</text>
+
+              <!-- Bottom branch: W_b x -->
+              <rect x="538" y="164" width="102" height="52" rx="6" fill="#fafafa" stroke="#bbbbbb" stroke-width="1.3"/>
+              <text x="589" y="185" text-anchor="middle" font-size="11" font-weight="700" fill="#222222">W_b x</text>
+              <text x="589" y="203" text-anchor="middle" font-size="9.5" fill="#666666">Linear signal path</text>
+
+              <!-- Merge to elementwise multiply circle -->
+              <path d="M 640 82 C 656 82, 666 104, 668 118" fill="none" stroke="#8f1d6b" stroke-width="1.5"/>
+              <path d="M 640 190 C 656 190, 666 168, 668 154" fill="none" stroke="#555555" stroke-width="1.5"/>
+
+              <circle cx="670" cy="136" r="15" fill="#e8f1fb" stroke="#1772d0" stroke-width="1.6"/>
+              <text x="670" y="141" text-anchor="middle" font-size="15" font-weight="700" fill="#1772d0">&#215;</text>
+
+              <text x="670" y="172" text-anchor="middle" font-size="10" font-weight="700" fill="#1772d0">e_val(x)</text>
+              <text x="584" y="246" text-anchor="middle" font-size="9.5" fill="#555555">Gating isolates regimes before attention</text>
+            </svg>
+            <figcaption>
+              <strong>Figure 4: Plain Linear vs. SwiGLU Response on Dissolved Oxygen.</strong>
+              Because SwiGLU multiplies a linear projection by a smooth sigmoid-weighted gate, an individual feature can remain quiet across healthy oxygen levels and activate sharply once water crosses into hypoxia.
+            </figcaption>
+          </figure>
+            <div class="alt-note">
+              <strong>Alternative:</strong> A plain <code>nn.Linear</code> projection enforces constant sensitivity everywhere - forcing the encoder to carry equal slope across healthy fluctuations and life-critical thresholds alike.
+            </div>
+          </div>
+
+          <div class="mod-block mod-var">
+            <span class="mod-tag">Variable Identity</span>
+            <h3 id="var-heading">3.2 Variable Identity: Shared Trainable Vocabulary</h3>
+            <p>
+              Each physical channel (water temperature, dissolved oxygen, chlorophyll-a, surface air temperature) maps via an integer variable ID into a learnable lookup table:
+            </p>
+
+<pre><code class="language-python">e_var = self.var_id_embed(var_ids)   # nn.Embedding(max_vars, d_var, padding_idx=0)</code></pre>
+
+            <p>
+              Unlike static labels, learned vectors let LakeFM discover physical affinities directly during pretraining - placing coupled drivers like air temperature near surface water temperature, or chlorophyll-a near light attenuation.
+            </p>
+            <div class="alt-note">
+              <strong>Alternative:</strong> Fixed one-hot encodings treat every sensor as completely orthogonal (giving zero similarity prior across related ecosystem variables), while text-prompt tokenizers bloat sequence length across thousands of sparse observations.
+            </div>
+          </div>
+
+          <div class="mod-block mod-dep">
+            <span class="mod-tag">Vertical Depth</span>
+            <h3 id="depth-heading">3.3 Vertical Depth: High-Resolution Fourier Bands</h3>
+            <p>
+              Normalized depth $d \in [0, 1]$ passes through 6 log-spaced Fourier sine and cosine bands (plus raw $d$) before a linear projection into the depth subspace:
+            </p>
+            <p>$$\gamma(d) = \big[d,\; \sin(\pi d),\; \cos(\pi d),\; \dots,\; \sin(32\pi d),\; \cos(32\pi d)\big], \qquad e_{\text{depth}}(d) = W_{\text{dep}}\gamma(d)$$</p>
+
+<pre><code class="language-python">e_dep = self.depth_proj(self.depth_pos_encoder(depth_vals))</code></pre>
+
+            <figure class="post-figure">
+              <svg viewBox="0 0 680 205" role="img" aria-labelledby="fig5-title fig5-desc" xmlns="http://www.w3.org/2000/svg" style="font-family: 'Source Sans 3', 'Segoe UI', Helvetica, Arial, sans-serif;">
+                <title id="fig5-title">Fourier Frequency Bands Resolve Sharp Lake Thermoclines</title>
+                <desc id="fig5-desc">Left graph shows temperature vs vertical lake depth from 0m to 10m. Coarse depth buckets produce staircase errors and raw scalar projections blur across the sharp 4m thermocline, while Fourier bands match the sharp temperature drop cleanly. Right diagram illustrates slow, mid, and high-frequency sinusoidal depth bands.</desc>
+                <rect x="0" y="0" width="680" height="205" fill="#ffffff"/>
+
+                <!-- Left plot: Temp vs Depth profile -->
+                <text x="174" y="22" text-anchor="middle" font-size="11.5" font-weight="700" fill="#222222">Depth Profile Across a Thermocline</text>
+
+                <!-- Thermocline highlight band -->
+                <rect x="64" y="88" width="236" height="34" fill="#edf7f0"/>
+                <text x="294" y="101" text-anchor="end" font-size="9" font-weight="700" fill="#2d7a4d">Sharp thermocline</text>
+                <text x="294" y="113" text-anchor="end" font-size="8.5" fill="#2d7a4d">(-10&#176;C in ~1m)</text>
+
+                <!-- Axes -->
+                <line x1="64" y1="36" x2="64" y2="178" stroke="#444444" stroke-width="1.2"/>
+                <line x1="64" y1="178" x2="300" y2="178" stroke="#444444" stroke-width="1.2"/>
+
+                <!-- Depth ticks -->
+                <text x="56" y="46" text-anchor="end" font-size="9.5" fill="#555555">0m</text>
+                <text x="56" y="108" text-anchor="end" font-size="9.5" fill="#555555">4m</text>
+                <text x="56" y="175" text-anchor="end" font-size="9.5" fill="#555555">10m</text>
+                <text x="20" y="108" text-anchor="middle" font-size="10" font-weight="600" fill="#222222" transform="rotate(-90 20 108)">Depth d</text>
+                <text x="182" y="196" text-anchor="middle" font-size="10" font-weight="600" fill="#222222">Water Temperature</text>
+
+                <!-- Raw scalar linear blur (diagonal gray dotted) -->
+                <line x1="268" y1="42" x2="94" y2="172" stroke="#888888" stroke-width="1.6" stroke-dasharray="3 3"/>
+                <text x="155" y="79" text-anchor="end" font-size="9" fill="#666666">Raw scalar (blurry)</text>
+
+                <!-- Coarse depth buckets (gray staircase) -->
+                <polyline points="262,42 262,84 180,84 180,132 100,132 100,172" fill="none" stroke="#9b7890" stroke-width="1.5" stroke-dasharray="5 3"/>
+                <text x="206" y="150" text-anchor="middle" font-size="9" fill="#8f1d6b">Fixed buckets</text>
+
+                <!-- Fourier continuous thermocline fit (smooth S-curve in emerald green) -->
+                <path d="M 272 42 L 268 78 C 266 96, 108 112, 102 132 L 96 172" fill="none" stroke="#2d7a4d" stroke-width="2.6" stroke-linecap="round"/>
+                <text x="260" y="54" text-anchor="end" font-size="9.5" font-weight="700" fill="#2d7a4d">Fourier profile</text>
+
+                <!-- Divider -->
+                <line x1="336" y1="18" x2="336" y2="188" stroke="#ececec" stroke-width="1.2"/>
+
+                <!-- Right panel: Multi-scale sine waves -->
+                <text x="506" y="22" text-anchor="middle" font-size="11.5" font-weight="700" fill="#222222">Multi-Scale Depth Frequencies</text>
+
+                <!-- Band 1: Slow -->
+                <rect x="356" y="38" width="308" height="42" rx="5" fill="#fafafa" stroke="#e0e0e0"/>
+                <path d="M 370 66 Q 405 46 440 66" fill="none" stroke="#2d7a4d" stroke-width="2"/>
+                <text x="458" y="56" font-size="10" font-weight="700" fill="#222222">Low band (&#960; d)</text>
+                <text x="458" y="70" font-size="9" fill="#555555">Broad surface vs. deep zone</text>
+
+                <!-- Band 2: Mid -->
+                <rect x="356" y="88" width="308" height="42" rx="5" fill="#fafafa" stroke="#e0e0e0"/>
+                <path d="M 370 109 Q 382 95 394 109 T 418 109 T 442 109" fill="none" stroke="#2d7a4d" stroke-width="2"/>
+                <text x="458" y="106" font-size="10" font-weight="700" fill="#222222">Mid band (4&#960; d)</text>
+                <text x="458" y="120" font-size="9" fill="#555555">Thermocline transition layer</text>
+
+                <!-- Band 3: High -->
+                <rect x="356" y="138" width="308" height="42" rx="5" fill="#f1f9f4" stroke="#2d7a4d"/>
+                <path d="M 370 159 Q 375 147 380 159 T 390 159 T 400 159 T 410 159 T 420 159 T 430 159 T 440 159" fill="none" stroke="#2d7a4d" stroke-width="2"/>
+                <text x="458" y="156" font-size="10" font-weight="700" fill="#2d7a4d">High band (32&#960; d)</text>
+                <text x="458" y="170" font-size="9" fill="#555555">Fine meter-scale boundaries</text>
+              </svg>
+              <figcaption>
+                <strong>Figure 5: Continuous Fourier Depth Encoding vs. Discretization &amp; Spectral Blur.</strong>
+                Multi-frequency sine/cosine bands let LakeFM resolve sharp vertical thermoclines without hardcoding fixed depth bins.
+              </figcaption>
+            </figure>
+
+            <div class="alt-note">
+              <strong>Alternatives:</strong> Discretizing depth into fixed bins (e.g., <code>0-1m</code>, <code>1-5m</code>) fails to generalize zero-shot to lakes with unseen depth grids (say a reading at <code>1.7m</code>), while feeding raw normalized depth into a plain MLP suffers from spectral bias and blurs sharp thermocline gradients.
+            </div>
+          </div>
+
+          <div class="mod-block mod-tim">
+            <span class="mod-tag">Calendar Time</span>
+            <h3 id="time-heading">3.4 Seasonality: Continuous Annual Phase</h3>
+            <p>
+              To ground predictions in seasonal solar forcing (such as spring warming vs. fall overturn), we map each date to normalized year progress $\phi = \frac{\text{dayofyear} - 1}{365.25} \in [0, 1]$ and encode it with $2\pi$-periodic sinusoids across multiple frequency scales $\omega$:
+            </p>
+            <p>$$e_{\text{time}}(\phi) = \big[\sin(2\pi\,\phi\,\omega),\;\; \cos(2\pi\,\phi\,\omega)\big]$$</p>
+
+<pre><code class="language-python">angles = torch.clamp(time_vals, 0.0, 1.0).unsqueeze(-1) * div_term
+e_tim = torch.cat((torch.sin(2 * math.pi * angles),
+                   torch.cos(2 * math.pi * angles)), dim=-1)</code></pre>
+
+            <figure class="post-figure">
+              <svg viewBox="0 0 680 185" role="img" aria-labelledby="fig6-title fig6-desc" xmlns="http://www.w3.org/2000/svg" style="font-family: 'Source Sans 3', 'Segoe UI', Helvetica, Arial, sans-serif;">
+                <title id="fig6-title">Circular Annual Sinusoidal Phase vs. Discontinuous Day-of-Year Index</title>
+                <desc id="fig6-desc">Left compares raw day-of-year 1 to 365 where Dec 31 and Jan 1 sit at opposite ends of a line despite being 24 hours apart. Right shows LakeFM's 2-pi periodic circular phase clock where Dec 31 wraps smoothly into Jan 1.</desc>
+                <rect x="0" y="0" width="680" height="185" fill="#ffffff"/>
+
+                <!-- Left card: Linear 1..365 cliff -->
+                <rect x="12" y="12" width="310" height="160" rx="6" fill="#faf1f6" stroke="#8f1d6b" stroke-dasharray="4 3"/>
+                <text x="167" y="34" text-anchor="middle" font-size="11.5" font-weight="700" fill="#8f1d6b">Raw Day-of-Year Index (1..365)</text>
+
+                <!-- Number line -->
+                <line x1="42" y1="106" x2="292" y2="106" stroke="#8f1d6b" stroke-width="2"/>
+                <circle cx="42" cy="106" r="5" fill="#8f1d6b"/>
+                <text x="42" y="126" text-anchor="middle" font-size="10" font-weight="700" fill="#222222">Jan 1</text>
+                <text x="42" y="140" text-anchor="middle" font-size="9" fill="#666666">(Day 1)</text>
+
+                <circle cx="167" cy="106" r="4" fill="#888888"/>
+                <text x="167" y="126" text-anchor="middle" font-size="10" fill="#555555">Jul 1</text>
+                <text x="167" y="140" text-anchor="middle" font-size="9" fill="#666666">(Day 182)</text>
+
+                <circle cx="292" cy="106" r="5" fill="#8f1d6b"/>
+                <text x="292" y="126" text-anchor="middle" font-size="10" font-weight="700" fill="#222222">Dec 31</text>
+                <text x="292" y="140" text-anchor="middle" font-size="9" fill="#666666">(Day 365)</text>
+
+                <!-- Artificial jump arc -->
+                <path d="M 48 96 Q 167 48 286 96" fill="none" stroke="#8f1d6b" stroke-width="1.5" stroke-dasharray="4 3"/>
+                <text x="167" y="68" text-anchor="middle" font-size="9.5" font-weight="700" fill="#8f1d6b">Artificial jump! (24 hrs apart)</text>
+
+                <!-- Right card: Circular phase clock -->
+                <rect x="342" y="12" width="326" height="160" rx="6" fill="#fffaf2" stroke="#b45309"/>
+                <text x="505" y="34" text-anchor="middle" font-size="11.5" font-weight="700" fill="#b45309">2&#960; Sinusoidal Annual Clock</text>
+
+                <!-- Ring -->
+                <circle cx="505" cy="102" r="48" fill="none" stroke="#b45309" stroke-width="2.2"/>
+                <circle cx="497" cy="55" r="4.5" fill="#b45309"/>
+                <circle cx="513" cy="55" r="4.5" fill="#b45309"/>
+                <text x="488" y="53" text-anchor="end" font-size="9.5" font-weight="700" fill="#222222">Dec 31</text>
+                <text x="522" y="53" text-anchor="start" font-size="9.5" font-weight="700" fill="#222222">Jan 1</text>
+                <text x="505" y="100" text-anchor="middle" font-size="9.5" font-weight="700" fill="#b45309">Smooth</text>
+                <text x="505" y="113" text-anchor="middle" font-size="9.5" font-weight="700" fill="#b45309">wraparound</text>
+
+                <!-- Other seasons -->
+                <circle cx="553" cy="102" r="3.5" fill="#b45309"/>
+                <text x="562" y="106" font-size="9.5" fill="#555555">Apr (Spring)</text>
+
+                <circle cx="505" cy="150" r="3.5" fill="#b45309"/>
+                <text x="505" y="165" text-anchor="middle" font-size="9.5" fill="#555555">Jul (Summer)</text>
+
+                <circle cx="457" cy="102" r="3.5" fill="#b45309"/>
+                <text x="448" y="106" text-anchor="end" font-size="9.5" fill="#555555">Oct (Fall)</text>
+              </svg>
+              <figcaption>
+                <strong>Figure 6: Periodic Calendar Encoding.</strong>
+                Wrapping year progress $\phi$ around a $2\pi$ cycle guarantees December 31 and January 1 sit adjacent in embedding space, unlike linear calendar indices or quantized month tokens.
+              </figcaption>
+            </figure>
+
+            <div class="alt-note">
+              <strong>Alternatives:</strong> Raw integer day-of-year scalars suffer a huge discontinuity every New Year&rsquo;s Eve (<code>365 &rarr; 1</code>), while discrete month buckets introduce artificial step jumps during rapid spring stratification and fall mixing.
+            </div>
+          </div>
+        </section>
+
+        <section aria-labelledby="silent-bug-heading">
+          <h2 id="silent-bug-heading">4. The Silent GPU Bug</h2>
+          <p>
+            Because every lake window has a different number of valid observations, our batch collator stacks identical-length samples cleanly - or right-pads shorter sequences with a sentinel float (<code>PAD_VAL_DEFAULT = 1e5</code>) so padded slots stand out unmistakably during debugging.
+          </p>
+          <p>
+            The moment we turned on mixed precision (<code>torch.autocast</code>), training exploded. Under <code>fp16</code> / <code>bf16</code>, feeding <code>1e5</code> into SwiGLU or high-frequency Fourier sines overflows to <code>inf</code> or <code>NaN</code> <strong>inside the very first embedding layer</strong> - and in IEEE floating point, masking later computes <code>NaN * 0.0 = NaN</code>, poisoning every valid gradient in the batch.
+          </p>
+
+          <figure class="post-figure">
+            <svg viewBox="0 0 720 232" role="img" aria-labelledby="fig7-title fig7-desc" xmlns="http://www.w3.org/2000/svg" style="font-family: 'Source Sans 3', 'Segoe UI', Helvetica, Arial, sans-serif;">
+              <title id="fig7-title">Why Downstream Attention Masks Fail Under Mixed Precision</title>
+              <desc id="fig7-desc">Two parallel pipeline rows. Top row shows naive order where 1e5 sentinel enters SwiGLU or sin(), overflows to NaN, and cannot be cleared by multiplying by 0 in the attention mask. Bottom row shows LakeFM sanitizing 1e5 to 0.0 using valid_mask before the first learned layer, keeping gradients clean.</desc>
+              <defs>
+                <marker id="arrowWarn" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+                  <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#8f1d6b"/>
+                </marker>
+                <marker id="arrowSafe" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+                  <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#1772d0"/>
+                </marker>
+              </defs>
+
+              <rect x="0" y="0" width="720" height="232" fill="#ffffff"/>
+
+              <!-- TOP TRACK: Broken Order -->
+              <rect x="12" y="14" width="696" height="94" rx="8" fill="#faf1f6" stroke="#8f1d6b" stroke-width="1.1"/>
+              <text x="26" y="34" font-size="11.5" font-weight="700" fill="#8f1d6b">Naive Pipeline: Wait Until Attention to Mask</text>
+
+              <rect x="26" y="46" width="124" height="46" rx="5" fill="#ffffff" stroke="#8f1d6b"/>
+              <text x="88" y="66" text-anchor="middle" font-size="11" font-weight="700" fill="#222222">Pad Sentinel</text>
+              <text x="88" y="82" text-anchor="middle" font-size="10" fill="#8f1d6b">x = 1e5</text>
+
+              <line x1="150" y1="69" x2="184" y2="69" stroke="#8f1d6b" stroke-width="1.6" marker-end="url(#arrowWarn)"/>
+
+              <rect x="190" y="46" width="142" height="46" rx="5" fill="#8f1d6b"/>
+              <text x="261" y="66" text-anchor="middle" font-size="11" font-weight="700" fill="#ffffff">SwiGLU / sin(1e5)</text>
+              <text x="261" y="82" text-anchor="middle" font-size="10" fill="#fce8f4">fp16 overflow &#8594; NaN</text>
+
+              <line x1="332" y1="69" x2="366" y2="69" stroke="#8f1d6b" stroke-width="1.6" marker-end="url(#arrowWarn)"/>
+
+              <rect x="372" y="46" width="142" height="46" rx="5" fill="#ffffff" stroke="#8f1d6b"/>
+              <text x="443" y="66" text-anchor="middle" font-size="11" font-weight="700" fill="#222222">Attn Mask (* 0)</text>
+              <text x="443" y="82" text-anchor="middle" font-size="10" font-weight="700" fill="#8f1d6b">NaN * 0.0 = NaN!</text>
+
+              <line x1="514" y1="69" x2="548" y2="69" stroke="#8f1d6b" stroke-width="1.6" marker-end="url(#arrowWarn)"/>
+
+              <rect x="554" y="46" width="138" height="46" rx="5" fill="#ffffff" stroke="#8f1d6b" stroke-dasharray="4 2"/>
+              <text x="623" y="66" text-anchor="middle" font-size="11" font-weight="700" fill="#8f1d6b">Backward Pass</text>
+              <text x="623" y="82" text-anchor="middle" font-size="10" fill="#555555">Entire batch poisoned</text>
+
+              <!-- BOTTOM TRACK: LakeFM Fix -->
+              <rect x="12" y="124" width="696" height="94" rx="8" fill="#f1f7fd" stroke="#1772d0" stroke-width="1.2"/>
+              <text x="26" y="144" font-size="11.5" font-weight="700" fill="#1772d0">LakeFM Fix: Pre-Projection Shield Before First Layer</text>
+
+              <rect x="26" y="156" width="124" height="46" rx="5" fill="#ffffff" stroke="#8f1d6b"/>
+              <text x="88" y="176" text-anchor="middle" font-size="11" font-weight="700" fill="#222222">Pad Sentinel</text>
+              <text x="88" y="192" text-anchor="middle" font-size="10" fill="#8f1d6b">x = 1e5</text>
+
+              <line x1="150" y1="179" x2="184" y2="179" stroke="#1772d0" stroke-width="1.6" marker-end="url(#arrowSafe)"/>
+
+              <rect x="190" y="156" width="142" height="46" rx="5" fill="#1772d0"/>
+              <text x="261" y="176" text-anchor="middle" font-size="11" font-weight="700" fill="#ffffff">valid_mask Shield</text>
+              <text x="261" y="192" text-anchor="middle" font-size="10" fill="#e8f1fb">1e5 &#8594; 0.0 pre-embed</text>
+
+              <line x1="332" y1="179" x2="366" y2="179" stroke="#1772d0" stroke-width="1.6" marker-end="url(#arrowSafe)"/>
+
+              <rect x="372" y="156" width="142" height="46" rx="5" fill="#ffffff" stroke="#1772d0"/>
+              <text x="443" y="176" text-anchor="middle" font-size="11" font-weight="700" fill="#222222">SwiGLU &amp; Fourier</text>
+              <text x="443" y="192" text-anchor="middle" font-size="10" fill="#1772d0">Finite activations</text>
+
+              <line x1="514" y1="179" x2="548" y2="179" stroke="#1772d0" stroke-width="1.6" marker-end="url(#arrowSafe)"/>
+
+              <rect x="554" y="156" width="138" height="46" rx="5" fill="#e8f1fb" stroke="#1772d0"/>
+              <text x="623" y="176" text-anchor="middle" font-size="11" font-weight="700" fill="#1772d0">Attn + Zero-Mask</text>
+              <text x="623" y="192" text-anchor="middle" font-size="10" fill="#222222">Clean gradients</text>
+            </svg>
+            <figcaption>
+              <strong>Figure 7: Pre-Projection Sentinel Sanitization Under Mixed Precision.</strong>
+              Masking inside attention happens too late once a nonlinear input projection has already overflowed <code>1e5</code> into <code>NaN</code>. Scrubbing invalid slots to benign zeros first keeps every activation and gradient finite.
+            </figcaption>
+          </figure>
+
+          <p>
+            The fix takes five defensive lines right at the top of <code>forward</code>, scrubbing invalid or padded coordinates to benign zeros <em>before</em> the first learned layer sees them:
+          </p>
+
+<pre><code class="language-python">valid = obs_mask.bool() &amp; pad_mask.bool()
+data = data.masked_fill(~valid, 0.0)
+depth_vals = depth_vals.masked_fill(~valid, 0.0)
+time_vals = time_vals.masked_fill(~valid, 0.0)
+var_ids = var_ids.masked_fill(~valid, 0)</code></pre>
+
+          <p>
+            As a second safeguard inside every encoder layer, we also zero out padded residual states so masked slots never accumulate drift across depth:
+          </p>
+
+<pre><code class="language-python">x = x.masked_fill(~valid.unsqueeze(-1), 0.0)</code></pre>
+        </section>
+
+        <aside class="post-callout" aria-labelledby="takeaway-heading">
+          <h2 id="takeaway-heading">Takeaway</h2>
+          <p>
+            Two lessons we learned while building LakeFM&rsquo;s tokenizer apply broadly to irregular scientific Transformers:
+          </p>
+          <ol>
+            <li>
+              <strong>Separating modalities before mixing works:</strong> Dedicated subspaces - with SwiGLU gates for non-linear thresholds and Fourier bands for continuous depth - gave our compact model far richer inductive bias than naive summation.
+            </li>
+            <li>
+              <strong>Sanitizing sentinels before layer zero avoids silent crashes:</strong> Under mixed precision, downstream attention masks cannot undo a <code>NaN</code> born inside the input embedding.
+            </li>
+          </ol>
+        </aside>
+
+        <p class="post-note">
+          In Part 2, we&rsquo;ll look at the next problem this sparse 1D stream creates: once we flatten variables and depths into a single sequence, how does self-attention know which tokens belong to the same physical variable?
+        </p>
+      </article>
+
+      <nav class="post-nav" aria-label="Post links">
+        <a href="../index.html">&larr; Back to Home</a>
+        <span>Read the paper: <a href="https://arxiv.org/pdf/2606.11268">LakeFM (KDD 2026)</a> &middot; <a href="lakefm-bts-2-structured-attention.html">Part 2: Structured Attention &rarr;</a></span>
+      </nav>
+    </main>
+
+    <script src="https://cdn.jsdelivr.net/npm/prismjs@1.29.0/prism.min.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/prismjs@1.29.0/components/prism-python.min.js" crossorigin="anonymous"></script>
+  </body>
+</html>
