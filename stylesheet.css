@@ -248,6 +248,12 @@ button:focus-visible {
   object-fit: contain;
 }
 
+.logo-row .logo-compact img {
+  width: 30px;
+  height: 30px;
+  margin-bottom: 4px;
+}
+
 .logo-row .logo-wide img {
   max-width: 128px;
   max-height: 24px;
@@ -264,7 +270,11 @@ button:focus-visible {
 
 .logo-row img.logo-sr {
   max-height: 15px;
-  margin-bottom: 6px;
+  margin-bottom: 10px;
+}
+
+.logo-row img.logo-vmware {
+  margin-bottom: 7px;
 }
 
 .logo-caption {
